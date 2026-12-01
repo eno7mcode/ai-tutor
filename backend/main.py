@@ -1,7 +1,12 @@
+﻿import json
+from pathlib import Path
+from typing import List, Optional
+
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from typing import List, Optional
 
 from ai import (
     ask_llm,
@@ -300,7 +305,6 @@ def post_revision_review(req: RevisionReviewRequest):
 
 @app.post("/api/learning-path")
 def create_learning_path(req: LearningPathRequest):
-    import json
     path_data = build_learning_path(req.goal, req.subject, req.education_level, req.curriculum, req.diagnostic_context)
     save_learning_path(req.student_id, req.subject, req.goal, json.dumps(path_data))
     return {"path": path_data, "paths": get_learning_paths(req.student_id)}
@@ -540,3 +544,29 @@ def create_timetable(item: TimetableItem):
 def remove_timetable(student_id: str, session_id: int):
     delete_session(student_id, session_id)
     return {"sessions": get_sessions(student_id)}
+
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+INDEX_FILE = STATIC_DIR / "index.html"
+
+if STATIC_DIR.is_dir():
+    assets_dir = STATIC_DIR / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/", include_in_schema=False)
+    def serve_root():
+        if INDEX_FILE.is_file():
+            return FileResponse(str(INDEX_FILE))
+        return {"detail": "Not Found"}
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa_fallback(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        candidate = (STATIC_DIR / full_path).resolve()
+        if candidate.is_file() and str(candidate).startswith(str(STATIC_DIR.resolve())):
+            return FileResponse(str(candidate))
+        if INDEX_FILE.is_file():
+            return FileResponse(str(INDEX_FILE))
+        raise HTTPException(status_code=404, detail="Not Found")
