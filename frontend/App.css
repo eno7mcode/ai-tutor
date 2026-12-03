@@ -5266,3 +5266,21 @@ html[data-theme='light'] #root {
   animation: none !important;
   transition: none !important;
 }
+
+.pdf-error {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(244, 63, 94, 0.4);
+  background: rgba(244, 63, 94, 0.08);
+  font-size: 13px;
+}
+
+.pdf-error small {
+  color: var(--muted);
+}

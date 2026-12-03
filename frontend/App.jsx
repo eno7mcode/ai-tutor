@@ -1727,9 +1727,11 @@ function StudyPilotWorkspace() {
   }
 
   const [pdfProgress, setPdfProgress] = useState(null) // null = idle, 0-100 while making the PDF
+  const [pdfError, setPdfError] = useState('')
 
   async function handleDownloadPdf() {
     if (pdfProgress !== null || !currentLessonText) return
+    setPdfError('')
     setPdfProgress(0)
     const title = currentTopicTitle || 'Lesson'
     const safeName = `${title.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'lesson'}-StudyPilot.pdf`
@@ -1777,10 +1779,9 @@ function StudyPilotWorkspace() {
       })
       addXp?.(5, 'Saved a lesson as PDF')
     } catch (err) {
-      // library missing, old phone or out of memory: use the browser's own "Save as PDF" instead
-      console.warn('[StudyPilot] direct PDF download failed, opening print instead:', err)
-      setExploreTab('lesson')
-      setTimeout(() => window.print(), 350)
+      // Show why (phones have no console), and let the student choose the browser's print-to-PDF instead.
+      console.warn('[StudyPilot] direct PDF download failed:', err)
+      setPdfError(String(err?.message || err || 'unknown error').slice(0, 160))
     } finally {
       setPdfProgress(null)
     }
@@ -2840,6 +2841,27 @@ function StudyPilotWorkspace() {
                 >
                   {pdfProgress !== null ? `Making PDF… ${pdfProgress}%` : 'Download PDF'}
                 </button>
+                {pdfError && (
+                  <div className="pdf-error" role="alert">
+                    <span>
+                      We couldn’t make the PDF on this device. <small>({pdfError})</small>
+                    </span>
+                    <button type="button" className="secondary-btn" onClick={handleDownloadPdf}>
+                      Try again
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      onClick={() => {
+                        setPdfError('')
+                        setExploreTab('lesson')
+                        setTimeout(() => window.print(), 350)
+                      }}
+                    >
+                      Use print instead
+                    </button>
+                  </div>
+                )}
                 <select
                   className="lang-select"
                   value=""

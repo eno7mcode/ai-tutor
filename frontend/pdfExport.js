@@ -50,7 +50,9 @@ export async function downloadLessonPdf({ renderInto, fileName = 'StudyPilot-les
     const usableW = pageW - margin * 2
     const usableH = pageH - margin * 2 - footer
     const ptPerPx = usableW / PAGE_CSS_WIDTH
-    const scale = Math.min(2, Math.max(1.2, window.devicePixelRatio || 1.5)) // sharp text, sane memory
+    // sharp text but sane memory: phones get a lighter setting (they run out of memory on huge pictures)
+    const isPhone = Math.min(window.innerWidth, window.innerHeight) < 700
+    const scale = isPhone ? 1.4 : Math.min(2, Math.max(1.2, window.devicePixelRatio || 1.5))
 
     // sections: the header block, then one block per lesson heading, then the references
     const sections = [...host.querySelectorAll('.pdf-block, .lesson-chunk')].filter((el) => el.offsetHeight > 0)
