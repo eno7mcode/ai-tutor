@@ -815,3 +815,39 @@ def ai_status(key: str = ""):
     if not admin or key != admin:
         raise HTTPException(status_code=403, detail="Not allowed. Set FEEDBACK_ADMIN_KEY and add ?key=... to the address.")
     return provider_status()
+
+
+# ---------------------------------------------------------------------------
+# The website itself. Snap Deploy runs only this backend, so the backend also serves the built frontend:
+# copy frontend/dist into backend/static after `npm run build` (see the deploy steps). Anything that is not
+# an /api/... address gets the website; the app's own pages (Home, Lesson, ...) all live in index.html.
+# Keep this at the very END of main.py so every /api route above wins.
+# ---------------------------------------------------------------------------
+from pathlib import Path as _Path
+
+from fastapi.responses import FileResponse as _FileResponse
+from fastapi.staticfiles import StaticFiles as _StaticFiles
+
+_STATIC_DIR = _Path(__file__).resolve().parent / "static"
+
+if (_STATIC_DIR / "index.html").is_file():
+    if (_STATIC_DIR / "assets").is_dir():
+        app.mount("/assets", _StaticFiles(directory=str(_STATIC_DIR / "assets")), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def website(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        wanted = (_STATIC_DIR / full_path).resolve()
+        if full_path and wanted.is_file() and _STATIC_DIR in wanted.parents:
+            return _FileResponse(str(wanted))  # favicon, images, etc.
+        return _FileResponse(str(_STATIC_DIR / "index.html"), headers={"Cache-Control": "no-cache"})
+
+else:
+
+    @app.get("/", include_in_schema=False)
+    def home():
+        return {
+            "status": "StudyPilot backend is running",
+            "website": "not built yet: run `npm run build` in frontend and copy frontend/dist to backend/static",
+        }
