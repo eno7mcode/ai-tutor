@@ -3,7 +3,6 @@ import confetti from 'canvas-confetti'
 import GameHub from './Games'
 import { pickSimulation } from './Simulations'
 import { ConceptMapView, ExamCountdown, ExamStudio, FeedbackButton, MyNotesView, TrialGate, ProgressDashboard, loadJSON, saveJSON } from './Studio'
-import { createRoot } from 'react-dom/client'
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import './App.css'
@@ -1735,57 +1734,42 @@ function StudyPilotWorkspace() {
     setPdfProgress(0)
     const title = currentTopicTitle || 'Lesson'
     const safeName = `${title.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'lesson'}-StudyPilot.pdf`
-    const sourcesForPdf = activeSources.slice(0, 12)
-    const videosForPdf = activeVideos.slice(0, 8)
     try {
-      const { downloadLessonPdf } = await import('./pdfExport')
-      await downloadLessonPdf({
-        fileName: safeName,
-        onProgress: (p) => setPdfProgress(p),
-        renderInto: (node) =>
-          new Promise((resolve) => {
-            const root = createRoot(node)
-            root.render(
-              <div className="app-shell theme-light pdf-sheet">
-                <div className="pdf-block pdf-title">
-                  <h1>{title}</h1>
-                  <p>
-                    StudyPilot lesson notes · {subject} ({educationLevel}) · {new Date().toLocaleDateString()}
-                  </p>
-                </div>
-                <LessonMarkdown content={currentLessonText} />
-                {(sourcesForPdf.length > 0 || videosForPdf.length > 0) && (
-                  <div className="pdf-block pdf-refs">
-                    <h2>References and videos</h2>
-                    <ol>
-                      {sourcesForPdf.map((s, i) => (
-                        <li key={`s${i}`}>
-                          {s.title || s.source} — {s.url}
-                        </li>
-                      ))}
-                      {videosForPdf.map((v, i) => (
-                        <li key={`v${i}`}>
-                          Video: {v.title}
-                          {v.channel ? ` (${v.channel})` : ''} — {v.url}
-                        </li>
-                      ))}
-                    </ol>
-                  </div>
-                )}
-              </div>
-            )
-            setTimeout(() => resolve(() => root.unmount()), 500)
-          }),
+      // The server makes the PDF in a second or two (phones are far too slow to build it themselves).
+      const res = await fetch(`${API_BASE}/api/lesson-pdf`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Student-Token': getOrCreateStudentToken(sid), 'X-Student-Id': sid },
+        body: JSON.stringify({
+          title,
+          subtitle: `StudyPilot lesson notes · ${subject} (${educationLevel}) · ${new Date().toLocaleDateString()}`,
+          markdown: currentLessonText,
+          sources: activeSources.slice(0, 15).map((s) => ({ title: s.title || s.source || '', url: s.url || '' })),
+          videos: activeVideos.slice(0, 10).map((v) => ({ title: v.title || '', channel: v.channel || '', url: v.url || '' })),
+        }),
       })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        throw new Error(data.detail || `server said ${res.status}`)
+      }
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = safeName
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 60000)
       addXp?.(5, 'Saved a lesson as PDF')
     } catch (err) {
       // Show why (phones have no console), and let the student choose the browser's print-to-PDF instead.
-      console.warn('[StudyPilot] direct PDF download failed:', err)
+      console.warn('[StudyPilot] PDF download failed:', err)
       setPdfError(String(err?.message || err || 'unknown error').slice(0, 160))
     } finally {
       setPdfProgress(null)
     }
   }
+
 
   async function refresh() {
     try {
@@ -2839,7 +2823,7 @@ function StudyPilotWorkspace() {
                   onClick={handleDownloadPdf}
                   disabled={!currentLessonText || pdfProgress !== null}
                 >
-                  {pdfProgress !== null ? `Making PDF… ${pdfProgress}%` : 'Download PDF'}
+                  {pdfProgress !== null ? 'Preparing PDF…' : 'Download PDF'}
                 </button>
                 {pdfError && (
                   <div className="pdf-error" role="alert">

@@ -817,6 +817,35 @@ def ai_status(key: str = ""):
     return provider_status()
 
 
+
+class LessonPdfRequest(BaseModel):
+    title: str = "Lesson"
+    subtitle: str = ""
+    markdown: str
+    sources: list = []
+    videos: list = []
+
+
+@app.post("/api/lesson-pdf")
+def lesson_pdf(req: LessonPdfRequest):
+    """Make the lesson PDF on the server (phones are too slow to build it themselves) and send it as a download."""
+    import re as _re
+
+    from fastapi.responses import Response
+
+    from pdf_maker import build_lesson_pdf
+
+    if not (req.markdown or "").strip():
+        raise HTTPException(status_code=400, detail="There is no lesson to save yet.")
+    try:
+        data = build_lesson_pdf(req.title, req.subtitle, req.markdown[:400_000], req.sources[:20], req.videos[:12])
+    except Exception as exc:
+        log.exception("PDF failed")
+        raise HTTPException(status_code=500, detail=f"Could not make the PDF: {exc}")
+    name = (_re.sub(r"[^A-Za-z0-9 _-]+", "", req.title).strip().replace(" ", "-") or "lesson") + "-StudyPilot.pdf"
+    return Response(content=data, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 # ---------------------------------------------------------------------------
 # The website itself. Snap Deploy runs only this backend, so the backend also serves the built frontend:
 # copy frontend/dist into backend/static after `npm run build` (see the deploy steps). Anything that is not
