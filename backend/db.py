@@ -39,6 +39,7 @@ def init_db():
         if "preferred_style" not in cols:
             db.execute("ALTER TABLE progress ADD COLUMN preferred_style TEXT NOT NULL DEFAULT 'worked_example'")
     init_adaptive_tables()
+    init_usage_and_cache_tables()
 
 
 def save_progress(student_id, topic, status, score=None, hints_used=0, preferred_style=None):
@@ -295,4 +296,112 @@ def get_student_model(student_id):
         "due_reviews": due_revisions(student_id),
         "mastery_summary": get_mastery_summary(student_id),
         "timetable": get_sessions(student_id),
+    }
+
+# ---------------------------------------------------------------------------
+# AI usage + spending (so the Claude budget can never be overspent)
+# ---------------------------------------------------------------------------
+def init_usage_and_cache_tables():
+    with connection() as db:
+        db.execute('''CREATE TABLE IF NOT EXISTS ai_usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider TEXT NOT NULL, model TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS feedback (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id TEXT, rating INTEGER, message TEXT, contact TEXT,
+            page TEXT, topic TEXT, education_level TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS lesson_cache (
+            cache_key TEXT PRIMARY KEY,
+            topic TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+
+
+def record_ai_usage(provider, model, input_tokens, output_tokens, cost_usd):
+    try:
+        with connection() as db:
+            db.execute(
+                "INSERT INTO ai_usage(provider,model,input_tokens,output_tokens,cost_usd) VALUES(?,?,?,?,?)",
+                (provider, model, int(input_tokens or 0), int(output_tokens or 0), float(cost_usd or 0)),
+            )
+    except Exception:
+        pass  # usage logging must never break a lesson
+
+
+def month_spend_usd(provider="anthropic"):
+    with connection() as db:
+        row = db.execute(
+            "SELECT COALESCE(SUM(cost_usd),0) s FROM ai_usage WHERE provider=? AND created_at >= ?",
+            (provider, date.today().replace(day=1).isoformat()),
+        ).fetchone()
+        return float(row["s"] or 0)
+
+
+def usage_summary():
+    with connection() as db:
+        rows = db.execute(
+            '''SELECT provider, model, COUNT(*) calls, SUM(input_tokens) input_tokens,
+                      SUM(output_tokens) output_tokens, ROUND(SUM(cost_usd), 4) cost_usd
+               FROM ai_usage WHERE created_at >= ? GROUP BY provider, model''',
+            (date.today().replace(day=1).isoformat(),),
+        ).fetchall()
+        lessons = db.execute("SELECT COUNT(*) n FROM lesson_cache").fetchone()["n"]
+        return {"this_month": [dict(r) for r in rows], "lessons_in_library": lessons}
+
+
+# ---------------------------------------------------------------------------
+# Lesson library (a lesson generated once is instant for every later student)
+# ---------------------------------------------------------------------------
+def get_cached_lesson(cache_key, max_age_days=30):
+    with connection() as db:
+        row = db.execute(
+            "SELECT payload_json, created_at FROM lesson_cache WHERE cache_key=? AND created_at >= ?",
+            (cache_key, (datetime.now(timezone.utc) - timedelta(days=max_age_days)).strftime("%Y-%m-%d %H:%M:%S")),
+        ).fetchone()
+        return json.loads(row["payload_json"]) if row else None
+
+
+def save_cached_lesson(cache_key, topic, payload):
+    with connection() as db:
+        db.execute(
+            '''INSERT INTO lesson_cache(cache_key, topic, payload_json, created_at) VALUES(?,?,?,CURRENT_TIMESTAMP)
+               ON CONFLICT(cache_key) DO UPDATE SET payload_json=excluded.payload_json, topic=excluded.topic,
+               created_at=CURRENT_TIMESTAMP''',
+            (cache_key, topic, json.dumps(payload, ensure_ascii=False)),
+        )
+
+
+def save_feedback(student_id, rating, message, contact, page, topic, education_level):
+    with connection() as db:
+        db.execute(
+            "INSERT INTO feedback(student_id,rating,message,contact,page,topic,education_level) VALUES(?,?,?,?,?,?,?)",
+            (student_id, rating, message, contact, page, topic, education_level),
+        )
+
+
+def feedback_report(limit=500):
+    """Everything you need to judge the student trial: feedback, average rating, active students, top topics."""
+    with connection() as db:
+        rows = [dict(r) for r in db.execute("SELECT * FROM feedback ORDER BY id DESC LIMIT ?", (int(limit),))]
+        avg = db.execute("SELECT AVG(rating), COUNT(*) FROM feedback WHERE rating IS NOT NULL").fetchone()
+        students = db.execute("SELECT COUNT(DISTINCT student_id) FROM progress").fetchone()[0]
+        active_7d = db.execute(
+            "SELECT COUNT(DISTINCT student_id) FROM progress WHERE updated_at >= datetime('now','-7 days')"
+        ).fetchone()[0]
+        top = [dict(r) for r in db.execute(
+            "SELECT topic, COUNT(*) AS students FROM progress GROUP BY lower(topic) ORDER BY students DESC LIMIT 15"
+        )]
+        lessons = db.execute("SELECT COUNT(*) FROM lesson_cache WHERE cache_key NOT LIKE 'route|%' AND cache_key NOT LIKE 'map|%' AND cache_key NOT LIKE 'games|%'").fetchone()[0]
+    return {
+        "average_rating": round(avg[0], 2) if avg[0] is not None else None,
+        "ratings": avg[1],
+        "students_total": students,
+        "students_last_7_days": active_7d,
+        "lessons_in_library": lessons,
+        "top_topics": top,
+        "feedback": rows,
     }

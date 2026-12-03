@@ -1,8 +1,11 @@
 .env
-.venv/
-node_modules/
+.env.*
+!.env.example
+*.db
+*.db-journal
 __pycache__/
 *.pyc
-*.sqlite
-*.db
-study_tutor.db
+.venv/
+venv/
+node_modules/
+dist/

@@ -1,0 +1,9 @@
+# Keep secrets and local data out of the server image
+.env
+.env.*
+*.db
+*.db-journal
+__pycache__/
+*.pyc
+.venv/
+venv/

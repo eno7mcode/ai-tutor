@@ -269,8 +269,118 @@ def simpson_markdown(rows: List[Dict]) -> str:
 # ---------------------------------------------------------------------------
 # High-level: build a "verified block" for a topic (or None)
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Regula Falsi (False Position) and Secant
+# ---------------------------------------------------------------------------
+def falsi_table(f, a: float, b: float, tol: float = 1e-6, nmax: int = 60) -> List[Dict]:
+    """False position: c = b - f(b)(b - a)/(f(b) - f(a)); keep the half where the sign changes.
+    Stops when |f(c)| < tol or c stops moving."""
+    fa, fb = f(a), f(b)
+    if fa == 0 or fb == 0 or fa * fb > 0:
+        raise ValueError("f(a) and f(b) must have strictly opposite signs")
+    rows, prev = [], None
+    for k in range(1, nmax + 1):
+        c = b - fb * (b - a) / (fb - fa)
+        fc = f(c)
+        keep = "stop"
+        rows.append({"k": k, "a": a, "b": b, "fa": fa, "fb": fb, "c": c, "fc": fc, "keep": keep})
+        if abs(fc) < tol or (prev is not None and abs(c - prev) < tol * 1e-2):
+            break
+        if fa * fc < 0:
+            b, fb = c, fc
+            rows[-1]["keep"] = "replace b"
+        else:
+            a, fa = c, fc
+            rows[-1]["keep"] = "replace a"
+        prev = c
+    return rows
+
+
+def falsi_markdown(rows: List[Dict], max_rows: Optional[int] = 10) -> str:
+    out = [
+        "| k | $a$ | $b$ | $f(a)$ | $f(b)$ | $c = b - f(b)\\dfrac{b-a}{f(b)-f(a)}$ | $f(c)$ | Next step |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    skip = _skip_set(len(rows), max_rows)
+    for i, r in enumerate(rows):
+        if i in skip:
+            if i == min(skip):
+                out.append("| … | … | … | … | … | … | … | … |")
+            continue
+        out.append(
+            f"| {r['k']} | {r['a']:.6f} | {r['b']:.6f} | {r['fa']:.6f} | {r['fb']:.6f} | {r['c']:.6f} | {r['fc']:.6f} | {r['keep']} |"
+        )
+    return "\n".join(out)
+
+
+def secant_table(f, x0: float, x1: float, tol: float = 1e-8, nmax: int = 30) -> List[Dict]:
+    rows = []
+    for k in range(1, nmax + 1):
+        f0, f1 = f(x0), f(x1)
+        if f1 == f0:
+            raise ValueError("f(x_k) = f(x_{k-1}): secant step undefined")
+        x2 = x1 - f1 * (x1 - x0) / (f1 - f0)
+        rows.append({"k": k, "x_prev": x0, "x": x1, "f_prev": f0, "fx": f1, "x_next": x2, "err": abs(x2 - x1)})
+        if abs(x2 - x1) < tol:
+            break
+        x0, x1 = x1, x2
+    return rows
+
+
+def secant_markdown(rows: List[Dict], max_rows: Optional[int] = 10) -> str:
+    out = [
+        "| k | $x_{k-1}$ | $x_k$ | $f(x_{k-1})$ | $f(x_k)$ | $x_{k+1}$ | $\\lvert x_{k+1}-x_k\\rvert$ |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    skip = _skip_set(len(rows), max_rows)
+    for i, r in enumerate(rows):
+        if i in skip:
+            if i == min(skip):
+                out.append("| … | … | … | … | … | … | … |")
+            continue
+        out.append(
+            f"| {r['k']} | {r['x_prev']:.8f} | {r['x']:.8f} | {r['f_prev']:.8f} | {r['fx']:.8f} | {r['x_next']:.8f} | {r['err']:.2e} |"
+        )
+    return "\n".join(out)
+
+
+def root_method_kind(topic: str) -> Optional[str]:
+    """Which code-checked numerical method a topic is about (None if it is not one of them)."""
+    t = (topic or "").lower()
+    if "regula" in t or "false position" in t or "falsi" in t:
+        return "falsi"
+    if "secant" in t:
+        return "secant"
+    if "bisection" in t:
+        return "bisection"
+    if "newton" in t and "law" not in t:
+        return "newton"
+    if "integration" in t or "simpson" in t or "integral" in t:
+        return "simpson"
+    return None
+
+
 def build_verified_example(topic: str) -> Optional[Dict]:
     t = (topic or "").lower()
+    kind = root_method_kind(topic)
+    if kind == "falsi":
+        ex = pick_example(topic)
+        f = compile_expr(ex["expr"])
+        rows = falsi_table(f, ex["a"], ex["b"])
+        last = rows[-1]
+        return {
+            "kind": "falsi", "example": ex, "fa": f(ex["a"]), "fb": f(ex["b"]),
+            "table_md": falsi_markdown(rows), "iterations": len(rows), "root": last["c"], "residual": last["fc"],
+        }
+    if kind == "secant":
+        ex = pick_example(topic)
+        f = compile_expr(ex["expr"])
+        rows = secant_table(f, ex["a"], ex["b"])
+        last = rows[-1]
+        return {
+            "kind": "secant", "example": ex, "table_md": secant_markdown(rows), "iterations": len(rows),
+            "root": last["x_next"], "residual": f(last["x_next"]),
+        }
     if "bisection" in t:
         ex = pick_example(topic)
         f = compile_expr(ex["expr"])
@@ -468,11 +578,51 @@ def simpson_steps(ex: Dict) -> Dict:
     }
 
 
+def falsi_steps(ex: Dict, show: int = 3) -> Dict:
+    f = compile_expr(ex["expr"])
+    rows = falsi_table(f, ex["a"], ex["b"])
+    steps = [
+        f"Check the ends: $f({ex['a']:g})={_fmt(f(ex['a']))}$ and $f({ex['b']:g})={_fmt(f(ex['b']))}$ have opposite signs, so a root is trapped in $[{ex['a']:g},{ex['b']:g}]$."
+    ]
+    for r in rows[:show]:
+        steps.append(
+            f"Iteration {r['k']}: $c={_fmt(r['b'])}-({_fmt(r['fb'])})\\dfrac{{{_fmt(r['b'])}-{_fmt(r['a'])}}}{{{_fmt(r['fb'])}-({_fmt(r['fa'])})}}={_fmt(r['c'])}$, "
+            f"$f(c)={_fmt(r['fc'])}$, so {r['keep'].replace('replace a', 'replace $a$ with $c$').replace('replace b', 'replace $b$ with $c$')}."
+        )
+    last = rows[-1]
+    steps.append(f"After {len(rows)} iterations $c\\approx {_fmt(last['c'])}$ with $f(c)\\approx {last['fc']:.2e}$.")
+    return {
+        "title": f"Regula Falsi on $f(x)={ex['latex']}$ over $[{ex['a']:g},{ex['b']:g}]$",
+        "steps": steps,
+        "takeaway": "One end usually stays fixed while the other creeps towards the root; that is why it can be slower than expected.",
+    }
+
+
+def secant_steps(ex: Dict, show: int = 3) -> Dict:
+    f = compile_expr(ex["expr"])
+    rows = secant_table(f, ex["a"], ex["b"])
+    steps = [f"Start with $x_0={ex['a']:g}$ and $x_1={ex['b']:g}$ (no sign condition needed)."]
+    for r in rows[:show]:
+        steps.append(f"k={r['k']}: $x_{{k+1}}={_fmt(r['x'])}-({_fmt(r['fx'])})\\dfrac{{{_fmt(r['x'])}-{_fmt(r['x_prev'])}}}{{{_fmt(r['fx'])}-({_fmt(r['f_prev'])})}}={_fmt(r['x_next'])}$.")
+    last = rows[-1]
+    steps.append(f"After {len(rows)} iterations $x\\approx {last['x_next']:.8f}$.")
+    return {
+        "title": f"Secant method on $f(x)={ex['latex']}$ from $x_0={ex['a']:g}$, $x_1={ex['b']:g}$",
+        "steps": steps,
+        "takeaway": "Like Newton's method but with a slope from the last two points, so no derivative is needed.",
+    }
+
+
 def verified_worked_examples(topic: str) -> Optional[List[Dict]]:
     """Two fully computed worked examples or None."""
     t = (topic or "").lower()
     first = pick_example(topic)
     second = EXAMPLES[(EXAMPLES.index(first) + 1) % len(EXAMPLES)]
+    kind = root_method_kind(topic)
+    if kind == "falsi":
+        return [falsi_steps(first), falsi_steps(second)]
+    if kind == "secant":
+        return [secant_steps(first), secant_steps(second)]
     if "bisection" in t:
         return [bisection_steps(first), bisection_steps(second)]
     if "newton" in t and "law" not in t:

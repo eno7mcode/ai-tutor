@@ -1,14 +1,12 @@
-﻿import json
-from pathlib import Path
+﻿from fastapi import Request, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from typing import List, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-
 from ai import (
+    anthropic_budget_left,
+    llm_tier,
     ask_llm,
     teach,
     followup,
@@ -38,17 +36,50 @@ from db import (
     resolve_misconception,
     clear_student_data,
     get_student_model,
+    usage_summary,
 )
+from config import AI_PROVIDERS, ANTHROPIC_MODEL, ANTHROPIC_MONTHLY_BUDGET_USD, GROQ_MODEL
 from documents import extract_text_from_upload
+from lesson_builder import build_lesson, build_lesson_stream, make_topic_facts, ndjson
+from games import make_games
+from studio import (
+    ask_my_notes,
+    build_study_plan,
+    concept_map,
+    explain_mistake,
+    generate_cbt,
+    make_variation,
+    notes_study_pack,
+)
 
 try:
-    from research import gather_topic_research
-except Exception:
+    from research import gather_topic_research, research_context, public_sources, public_videos
+except Exception as _research_err:  # make a broken research module LOUD instead of silently disabling it
+    import logging as _logging
+
+    _logging.getLogger("studypilot").error("research.py failed to import, web/video research is OFF: %s", _research_err)
     gather_topic_research = None
+    research_context = lambda sources, limit=6000, videos=None: ""
+    public_sources = lambda s: s
+    public_videos = lambda v: v
+
+import logging
+
+log = logging.getLogger("studypilot")
 
 init_db()
 
+
+
 app = FastAPI(title="StudyPilot AI Backend")
+
+# Early-testing mode: only the first TRIAL_MAX_TESTERS people can use the app (see trial.py).
+# Registered before CORS so CORS wraps it and the browser can read its "please join first" reply.
+from trial import init_trial_tables, router as trial_router, touch as trial_touch, trial_gate  # noqa: E402
+
+init_trial_tables()
+app.middleware("http")(trial_gate)
+app.include_router(trial_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -84,6 +115,9 @@ class LearnTopicRequest(BaseModel):
     teaching_style: str = "Adaptive (Socratic by default)"
     learner_context: str = ""
     student_id: str = "student-default"
+    length: str = "full"  # "full" (~12-20 printed pages) or "standard" (~6-8 pages)
+    notes: str = ""
+    force: bool = False  # True = ignore the lesson library and write a fresh lesson
 
 
 class TopicPackRequest(BaseModel):
@@ -211,6 +245,124 @@ def health():
     return {"status": "ok"}
 
 
+class GamesRequest(BaseModel):
+    topic: str
+    subject: str = "General"
+    education_level: str = "University / College"
+    force: bool = False
+
+
+@app.post("/api/games")
+def games_for_topic(req: GamesRequest):
+    """Content for the five learning games (Groq by default; cached in the lesson library)."""
+    try:
+        return make_games(req.topic, req.subject, req.education_level, req.force)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+# ---------------------------------------------------------------------------
+# Studio: Exam & Planner, Concept Map, My Notes
+# ---------------------------------------------------------------------------
+class CbtRequest(BaseModel):
+    subject: str = "General"
+    topics: list[str] = []
+    education_level: str = "University / College"
+    count: int = 20
+    style: str = "jamb"
+
+
+class CbtQuestion(BaseModel):
+    q: str
+    options: list[str]
+    correct: int
+    chosen: int | None = None
+    topic: str = ""
+    education_level: str = "University / College"
+
+
+class PlanRequest(BaseModel):
+    exam_date: str
+    minutes_per_day: int = 45
+    topics: list[str] = []
+    weak_topics: list[str] = []
+
+
+class MapRequest(BaseModel):
+    topic: str
+    subject: str = "General"
+    education_level: str = "University / College"
+    force: bool = False
+
+
+class NotesAskRequest(BaseModel):
+    notes: str
+    question: str
+
+
+class NotesPackRequest(BaseModel):
+    notes: str
+    subject: str = "General"
+    education_level: str = "University / College"
+
+
+def _studio(fn, *args):
+    try:
+        return fn(*args)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/api/cbt/generate")
+def cbt_generate(req: CbtRequest):
+    return {"questions": _studio(generate_cbt, req.subject, req.topics, req.education_level, req.count, req.style)}
+
+
+@app.post("/api/cbt/explain")
+def cbt_explain(req: CbtQuestion):
+    return {"lesson": _studio(explain_mistake, req.q, req.options, req.correct, req.chosen, req.topic, req.education_level)}
+
+
+@app.post("/api/cbt/variation")
+def cbt_variation(req: CbtQuestion):
+    return {"question": _studio(make_variation, req.q, req.options, req.correct, req.topic, req.education_level)}
+
+
+@app.post("/api/study-plan")
+def study_plan(req: PlanRequest):
+    return _studio(build_study_plan, req.exam_date, req.minutes_per_day, req.topics, req.weak_topics)
+
+
+@app.post("/api/concept-map")
+def concept_map_endpoint(req: MapRequest):
+    return _studio(concept_map, req.topic, req.subject, req.education_level, req.force)
+
+
+@app.post("/api/notes/ask")
+def notes_ask(req: NotesAskRequest):
+    return _studio(ask_my_notes, req.notes, req.question)
+
+
+@app.post("/api/notes/study-pack")
+def notes_pack(req: NotesPackRequest):
+    return _studio(notes_study_pack, req.notes, req.subject, req.education_level)
+
+
+@app.get("/api/usage")
+def ai_usage():
+    """How much AI was used this month, and how much Claude budget is left."""
+    return {
+        "providers": AI_PROVIDERS,
+        "claude_model": ANTHROPIC_MODEL,
+        "groq_model": GROQ_MODEL,
+        "claude_budget_usd": ANTHROPIC_MONTHLY_BUDGET_USD,
+        "claude_budget_left_usd": round(anthropic_budget_left(), 4),
+        **usage_summary(),
+    }
+
+
 @app.get("/api/student-model/{student_id}")
 def read_student_model(student_id: str):
     return get_student_model(student_id)
@@ -227,7 +379,8 @@ def get_topic_pack(req: TopicPackRequest):
     """Diagnostic, practice + hints, transfer, quiz, flashcards, cram points, worked examples.
     Always returns 200; missing keys make the frontend fall back to its simple defaults."""
     try:
-        pack = make_topic_pack(req.topic, req.subject, req.education_level, req.notes)
+        with llm_tier("fast"):
+            pack = make_topic_pack(req.topic, req.subject, req.education_level, req.notes)
     except Exception:
         pack = {"topic": req.topic}
     return {"pack": pack}
@@ -235,7 +388,8 @@ def get_topic_pack(req: TopicPackRequest):
 
 @app.post("/api/three-levels")
 def get_three_levels(req: ThreeLevelRequest):
-    levels = explain_three_levels(req.topic, req.subject, req.education_level, req.notes)
+    with llm_tier("fast"):
+        levels = explain_three_levels(req.topic, req.subject, req.education_level, req.notes)
     return {"topic": req.topic, "levels": levels}
 
 
@@ -277,7 +431,7 @@ def run_teachback_evaluation(req: TeachBackRequest):
     except Exception:
         raise HTTPException(
             status_code=503,
-            detail="Couldn't grade your explanation right now (the AI is busy). Your mastery score was not changed - please try again.",
+            detail="We couldn't check your explanation just now. Your score hasn't changed. Please try again.",
         )
     avg = (evaluation["accuracy"] + evaluation["completeness"]) / 2.0
     delta = 16.0 if avg >= 75 else 6.0
@@ -305,6 +459,7 @@ def post_revision_review(req: RevisionReviewRequest):
 
 @app.post("/api/learning-path")
 def create_learning_path(req: LearningPathRequest):
+    import json
     path_data = build_learning_path(req.goal, req.subject, req.education_level, req.curriculum, req.diagnostic_context)
     save_learning_path(req.student_id, req.subject, req.goal, json.dumps(path_data))
     return {"path": path_data, "paths": get_learning_paths(req.student_id)}
@@ -350,22 +505,46 @@ def _fallback_topic_fact(topic_text: str) -> str:
 def topic_fact(req: TopicFactRequest):
     t = (req.topic or "").strip()
     if not t:
-        return {"fact": ""}
+        return {"fact": "", "sources": []}
+    research_data = {"sources": []}
+    if callable(gather_topic_research):
+        try:
+            research_data = gather_topic_research(t, req.subject)
+        except Exception:
+            pass
+    sources = research_data.get("sources", [])
+    evidence = research_context(sources, 3500) if sources else "No web sources were available. Do not invent historical attributions, dates, quotations, or named discoverers. State uncertainty plainly."
     try:
         fact = ask_llm(
             system_prompt=(
-                "You are a vivid science and history storyteller hooking a student BEFORE a lesson begins. "
-                "Write 2 to 3 engaging sentences covering: (1) who created, discovered, or formalized the topic and "
-                "approximately when/where, (2) why or what problem motivated it, and (3) one intriguing, surprising, "
-                "or counterintuitive twist to spark curiosity. Do NOT teach formulas, steps, or homework rules."
+                "You are StudyPilot's careful educational historian. Write a complete, self-contained background note "
+                "in 3-5 sentences. Use only the supplied evidence for specific names, dates, places, quotations and "
+                "historical priority. If evidence is insufficient, say so and explain the broadly established context "
+                "without inventing an origin story. Never fabricate a quotation. Finish every sentence; do not end mid-thought."
             ),
-            user_prompt=f"Topic: {t}\nSubject: {req.subject}\nLevel: {req.education_level}",
-            max_tokens=190,
-            temperature=0.45,
+            user_prompt=f"Topic: {t}\nSubject: {req.subject}\nLearner level: {req.education_level}\nWEB EVIDENCE:\n{evidence}\nWrite a clear background paragraph for a student.",
+            max_tokens=360,
+            temperature=0.2,
         )
-        return {"fact": fact.strip() or _fallback_topic_fact(t)}
+        fact = (fact or "").strip().strip('"“”')
+        # Never send a visibly truncated paragraph to the frontend.
+        if not fact or fact.endswith(("...", "…", ",", ";", ":")) or fact[-1:] not in ".!?)]}”’":
+            fact = _fallback_topic_fact(t)
+        return {"fact": fact, "sources": public_sources(sources), "research_status": research_data.get("research_status", "unavailable")}
     except Exception:
-        return {"fact": _fallback_topic_fact(t)}
+        return {"fact": _fallback_topic_fact(t), "sources": public_sources(sources),
+                "research_status": research_data.get("research_status", "unavailable")}
+
+
+@app.post("/api/research")
+def research_topic_endpoint(req: TopicFactRequest):
+    if not callable(gather_topic_research):
+        return {"sources": [], "videos": [], "research_status": "unavailable"}
+    try:
+        r = gather_topic_research(req.topic, req.subject)
+        return {**r, "sources": public_sources(r.get("sources", [])), "videos": public_videos(r.get("videos", []))}
+    except Exception as exc:
+        return {"sources": [], "videos": [], "research_status": "unavailable", "message": str(exc)[:240]}
 
 
 @app.post("/api/topics")
@@ -402,9 +581,14 @@ async def analyze_file(
     education_level: str = Form("University / College"),
 ):
     content = await extract_text_from_upload(file)
-    trimmed = (content or "")[:7000]
-    result = extract_topics(TopicsRequest(notes=trimmed, subject=subject, education_level=education_level))
-    return {"notes": trimmed, "topics": result["topics"], "filename": file.filename}
+    full = (content or "")[:400_000]  # keep the whole document for "My Notes" questions
+    try:
+        with llm_tier("fast"):
+            result = extract_topics(TopicsRequest(notes=full[:7000], subject=subject, education_level=education_level))
+        topics = result["topics"]
+    except Exception:
+        topics = []
+    return {"notes": full, "topics": topics, "filename": file.filename, "characters": len(full)}
 
 
 @app.post("/api/explain")
@@ -422,35 +606,71 @@ def explain_topic(req: ExplainRequest):
     return {"topic": req.topic, "explanation": explanation, "sources": []}
 
 
-@app.post("/api/learn-topic")
-def learn_topic(req: LearnTopicRequest):
-    research_data = {"sources": [], "videos": []}
-    if callable(gather_topic_research):
-        try:
-            research_data = gather_topic_research(req.topic, req.subject)
-        except Exception:
-            research_data = {"sources": [], "videos": []}
+def _misconception_context(student_id: str) -> str:
+    try:
+        model = get_student_model(student_id)
+        tags = [m["tag"] for m in model.get("misconceptions", [])[:3]]
+        return f" Address these past misconceptions directly: {', '.join(tags)}." if tags else ""
+    except Exception:
+        return ""
 
-    model = get_student_model(req.student_id)
-    misc_tags = [m["tag"] for m in model.get("misconceptions", [])[:3]]
-    misc_context = f" Address these past misconceptions directly: {', '.join(misc_tags)}." if misc_tags else ""
 
-    explanation = teach(
-        topic=req.topic,
-        notes="",
-        sources=research_data.get("sources", []),
-        level=req.level,
+def _lesson_kwargs(req: "LearnTopicRequest") -> dict:
+    return dict(
         subject=req.subject,
         education_level=req.education_level,
+        level=req.level,
         teaching_style=req.teaching_style,
-        learner_context=f"{req.learner_context}{misc_context}",
+        learner_context=f"{req.learner_context}{_misconception_context(req.student_id)}",
+        length=req.length,
+        notes=(req.notes or "")[:4000],
+        force=req.force,
     )
-    return {
-        "topic": req.topic,
-        "explanation": explanation,
-        "sources": research_data.get("sources", []),
-        "videos": research_data.get("videos", []),
-    }
+
+
+@app.post("/api/learn-topic-stream")
+def learn_topic_stream(req: LearnTopicRequest, request: Request):
+    """Streams the lesson as newline-delimited JSON events (see lesson_builder.py)."""
+    try:
+        trial_touch(request.headers.get("X-Student-Id", ""), "/api/learn-topic-stream", (req.topic or "")[:60])
+    except Exception:
+        pass
+
+    def events():
+        try:
+            yield from build_lesson_stream(req.topic, **_lesson_kwargs(req))
+        except Exception as exc:  # never break the stream without telling the UI why
+            log.exception("Lesson stream stopped")
+            yield {"type": "error", "detail": "Something went wrong while writing your lesson. Please try again.", "debug": str(exc)}
+
+    return StreamingResponse(
+        ndjson(events()),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/learn-topic")
+def learn_topic(req: LearnTopicRequest):
+    """Same lesson, returned in one response (for clients that cannot read a stream)."""
+    try:
+        return build_lesson(req.topic, **_lesson_kwargs(req))
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/api/topic-facts")
+def topic_facts(req: TopicFactRequest):
+    """'Did you know?' facts for a topic, grounded in web research."""
+    research = {"sources": [], "videos": []}
+    if callable(gather_topic_research):
+        try:
+            research = gather_topic_research(req.topic, req.subject)
+        except Exception:
+            pass
+    with llm_tier("fast"):
+        facts = make_topic_facts(req.topic, req.subject, research.get("sources", []), research.get("videos", []))
+    return {"facts": facts, "sources": public_sources(research.get("sources", []))}
 
 
 @app.post("/api/chat")
@@ -546,27 +766,52 @@ def remove_timetable(student_id: str, session_id: int):
     return {"sessions": get_sessions(student_id)}
 
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
-INDEX_FILE = STATIC_DIR / "index.html"
+class FeedbackRequest(BaseModel):
+    student_id: str = ""
+    rating: Optional[int] = None
+    message: str = ""
+    contact: str = ""
+    page: str = ""
+    topic: str = ""
+    education_level: str = ""
 
-if STATIC_DIR.is_dir():
-    assets_dir = STATIC_DIR / "assets"
-    if assets_dir.is_dir():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
-    @app.get("/", include_in_schema=False)
-    def serve_root():
-        if INDEX_FILE.is_file():
-            return FileResponse(str(INDEX_FILE))
-        return {"detail": "Not Found"}
+@app.post("/api/feedback")
+def send_feedback(req: FeedbackRequest):
+    from db import save_feedback
 
-    @app.get("/{full_path:path}", include_in_schema=False)
-    def serve_spa_fallback(full_path: str):
-        if full_path.startswith("api/"):
-            raise HTTPException(status_code=404, detail="Not Found")
-        candidate = (STATIC_DIR / full_path).resolve()
-        if candidate.is_file() and str(candidate).startswith(str(STATIC_DIR.resolve())):
-            return FileResponse(str(candidate))
-        if INDEX_FILE.is_file():
-            return FileResponse(str(INDEX_FILE))
-        raise HTTPException(status_code=404, detail="Not Found")
+    rating = max(1, min(5, int(req.rating))) if req.rating else None
+    message = (req.message or "").strip()[:3000]
+    if not rating and not message:
+        raise HTTPException(status_code=400, detail="Pick a face or write a few words first.")
+    save_feedback(req.student_id[:80], rating, message, (req.contact or "").strip()[:120], req.page[:40], req.topic[:120], req.education_level[:60])
+    # Also printed to the server log, so feedback is never lost even if the database file is reset on redeploy.
+    log.info("FEEDBACK rating=%s page=%s topic=%r contact=%r message=%r", rating, req.page, req.topic, req.contact, message)
+    return {"ok": True}
+
+
+@app.get("/api/feedback/report")
+def feedback_report_view(key: str = ""):
+    """Trial dashboard data. Set FEEDBACK_ADMIN_KEY in the environment, then open /api/feedback/report?key=YOUR_KEY"""
+    import os
+
+    from db import feedback_report
+
+    admin = os.getenv("FEEDBACK_ADMIN_KEY", "")
+    if not admin or key != admin:
+        raise HTTPException(status_code=403, detail="Not allowed.")
+    return feedback_report()
+
+
+@app.get("/api/ai-status")
+def ai_status(key: str = ""):
+    """For you, the owner: is each AI model working right now? Open /api/ai-status?key=YOUR_FEEDBACK_ADMIN_KEY"""
+    import os
+
+    from ai import provider_status
+
+    admin = os.getenv("FEEDBACK_ADMIN_KEY", "")
+    # Always locked: each check makes small paid AI calls, so strangers must not be able to trigger it.
+    if not admin or key != admin:
+        raise HTTPException(status_code=403, detail="Not allowed. Set FEEDBACK_ADMIN_KEY and add ?key=... to the address.")
+    return provider_status()

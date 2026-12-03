@@ -1,9 +1,34 @@
-import React, { Component, useEffect, useMemo, useRef, useState } from 'react'
+import React, { Component, createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import confetti from 'canvas-confetti'
+import GameHub from './Games'
+import { pickSimulation } from './Simulations'
+import { ConceptMapView, ExamCountdown, ExamStudio, FeedbackButton, MyNotesView, TrialGate, ProgressDashboard, loadJSON, saveJSON } from './Studio'
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import './App.css'
 
 const API_BASE = import.meta.env.VITE_API_BASE || ''
+
+// Lets lesson text ask the tutor to re-explain a section or a formula ("Explain simpler" buttons).
+const TutorActions = createContext(null)
+
+// Every browser gets its own student id, so students on the live site never share progress.
+function getOrCreateStudentId() {
+  try {
+    let id = window.localStorage.getItem('studypilot_student_id')
+    if (!id) {
+      const rand =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : Math.random().toString(36).slice(2) + Date.now().toString(36)
+      id = `stu_${rand}`
+      window.localStorage.setItem('studypilot_student_id', id)
+    }
+    return id
+  } catch {
+    return 'student-default'
+  }
+}
 
 class AppErrorBoundary extends Component {
   constructor(props) {
@@ -33,10 +58,10 @@ class AppErrorBoundary extends Component {
       return (
         <div className="error-recovery-screen">
           <div className="recovery-card">
-            <h2>Let's get your learning space back</h2>
+            <h2>Something broke on this page</h2>
             <p>{String(this.state.error?.message || this.state.error)}</p>
             <button type="button" className="primary-btn" onClick={this.resetBoundary}>
-              Reload learning space
+              Try again
             </button>
           </div>
         </div>
@@ -67,6 +92,7 @@ async function request(path, options = {}, studentId = 'student-default') {
   const token = getOrCreateStudentToken(studentId)
   const mergedHeaders = {
     'X-Student-Token': token,
+    'X-Student-Id': studentId,
     ...(options.headers || {}),
   }
   const res = await fetch(`${API_BASE}${path}`, {
@@ -78,6 +104,47 @@ async function request(path, options = {}, studentId = 'student-default') {
     throw new Error(data.detail || data.error || `Request failed (${res.status})`)
   }
   return data
+}
+
+/**
+ * POST a JSON body and read a newline-delimited JSON stream, calling onEvent for each event.
+ * Used by the lesson builder so sections, facts and sources appear while the lesson is written.
+ */
+async function streamRequest(path, body, studentId, onEvent, signal) {
+  const token = getOrCreateStudentToken(studentId)
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Student-Token': token, 'X-Student-Id': studentId },
+    body: JSON.stringify(body),
+    signal,
+  })
+  if (!res.ok || !res.body) {
+    const data = await res.json().catch(() => ({}))
+    throw new Error(data.detail || data.error || `Request failed (${res.status})`)
+  }
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  const flush = (line) => {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    try {
+      onEvent(JSON.parse(trimmed))
+    } catch {
+      /* ignore a malformed line */
+    }
+  }
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    let nl
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      flush(buffer.slice(0, nl))
+      buffer = buffer.slice(nl + 1)
+    }
+  }
+  flush(buffer + decoder.decode())
 }
 
 function json(body) {
@@ -113,9 +180,16 @@ export function normalizeMathSource(raw = '') {
     .replace(/\\_/g, '_')
     .replace(/\\\{/g, '{')
     .replace(/\\\}/g, '}')
-    .replace(/\\\[([\s\S]*?)\\\]/g, (_, expr) => `\n$$\n${expr.trim()}\n$$\n`)
+    // \[ ... \] -> $$ ... $$, but NEVER across a section heading: a formula cut off in one section must not
+    // swallow the next section. A \[ left without its partner is simply dropped.
+    .replace(/\\\[((?:(?!\n\s*#{1,6}\s)[\s\S])*?)\\\]/g, (_, expr) => `\n$$\n${expr.trim()}\n$$\n`)
+    .replace(/\\\[/g, '')
+    .replace(/\\\]/g, '')
     .replace(/\\\(([\s\S]*?)\\\)/g, (_, expr) => `$${expr.trim()}$`)
-    .replace(/\$\$\s*([^\n$]{1,24})\s*\$\$/g, '$$$1$$')
+    // Put every $$ on its own line, so text glued to a formula
+    // ("... \right). $$**Answer:**") can never keep a display block open.
+    .replace(/[ \t]*\$\$[ \t]*/g, '\n$$$$\n')
+    .replace(/\n{3,}/g, '\n\n')
     .replace(/(^|[^\\a-zA-Z])frac\{([^{}]+)\}\{([^{}]+)\}/g, '$1\\frac{$2}{$3}')
     .replace(/(^|[^\\a-zA-Z])frac([0-9])([0-9a-zA-Z])/g, '$1\\frac{$2}{$3}')
     .replace(/~\s*(?=[a-zA-Z0-9\\])/g, ' ')
@@ -124,7 +198,8 @@ export function normalizeMathSource(raw = '') {
 
 function renderInlineMarkdown(text = '') {
   const str = normalizeMathSource(text)
-  const tokenRegex = /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|`[^`\n]+?`)/g
+  const tokenRegex =
+    /(\[[^\]\n]+\]\(https?:\/\/(?:[^()\s]|\([^()\s]*\))+\)|\$\$[\s\S]+?\$\$|\$[^$\n]+?\$|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|`[^`\n]+?`|\[V?\d{1,2}\])/g
   const parts = []
   let lastIndex = 0
   let match
@@ -134,14 +209,28 @@ function renderInlineMarkdown(text = '') {
       parts.push(str.slice(lastIndex, match.index))
     }
     const token = match[0]
-    if (token.startsWith('$$') && token.endsWith('$$')) {
+    const link = token.match(/^\[([^\]]+)\]\((https?:\/\/\S+)\)$/)
+    if (link) {
+      parts.push(
+        <a key={`a-${match.index}`} href={link[2]} target="_blank" rel="noreferrer" className="md-link">
+          {link[1]}
+        </a>
+      )
+    } else if (/^\[V?\d{1,2}\]$/.test(token)) {
+      parts.push(
+        <sup key={`cite-${match.index}`} className={token.startsWith('[V') ? 'cite cite-video' : 'cite'}>
+          {token}
+        </sup>
+      )
+    } else if (token.startsWith('$$') && token.endsWith('$$')) {
       parts.push(<MathBlock key={`m-${match.index}`} expr={token.slice(2, -2).trim()} display />)
     } else if (token.startsWith('$') && token.endsWith('$')) {
       parts.push(<MathBlock key={`m-${match.index}`} expr={token.slice(1, -1).trim()} display={false} />)
     } else if (token.startsWith('**') && token.endsWith('**')) {
-      parts.push(<strong key={`b-${match.index}`}>{token.slice(2, -2)}</strong>)
+      // Render the inside too, so math in **bold $x$ text** becomes KaTeX instead of raw "$x$"
+      parts.push(<strong key={`b-${match.index}`}>{renderInlineMarkdown(token.slice(2, -2))}</strong>)
     } else if (token.startsWith('*') && token.endsWith('*')) {
-      parts.push(<em key={`em-${match.index}`}>{token.slice(1, -1)}</em>)
+      parts.push(<em key={`em-${match.index}`}>{renderInlineMarkdown(token.slice(1, -1))}</em>)
     } else if (token.startsWith('`') && token.endsWith('`')) {
       parts.push(<code key={`c-${match.index}`}>{token.slice(1, -1)}</code>)
     } else {
@@ -156,19 +245,38 @@ function renderInlineMarkdown(text = '') {
   return parts
 }
 
+// Formulas are rendered once and remembered, so re-drawing a long lesson stays fast.
+const KATEX_CACHE = new Map()
+function renderKatexCached(expr, display) {
+  if (!expr) return null
+  const key = `${display ? 'D' : 'I'}|${expr}`
+  if (KATEX_CACHE.has(key)) return KATEX_CACHE.get(key)
+  let html = null
+  try {
+    html = katex.renderToString(expr, { displayMode: display, throwOnError: true })
+  } catch {
+    html = null
+  }
+  if (KATEX_CACHE.size > 3000) KATEX_CACHE.clear()
+  KATEX_CACHE.set(key, html)
+  return html
+}
+
+export function slugify(text = '') {
+  return (
+    'sec-' +
+    String(text)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 60)
+  )
+}
+
 function MathBlock({ expr = '', display = false }) {
+  const actions = useContext(TutorActions)
   const cleanExpr = String(expr || '').trim()
-  const html = useMemo(() => {
-    if (!cleanExpr) return null
-    try {
-      return katex.renderToString(cleanExpr, {
-        displayMode: display,
-        throwOnError: true,
-      })
-    } catch {
-      return null
-    }
-  }, [cleanExpr, display])
+  const html = useMemo(() => renderKatexCached(cleanExpr, display), [cleanExpr, display])
 
   if (!html) {
     return display ? (
@@ -178,9 +286,24 @@ function MathBlock({ expr = '', display = false }) {
     )
   }
 
-  return display ? (
-    <div className="math-display" dangerouslySetInnerHTML={{ __html: html }} />
-  ) : (
+  if (display) {
+    return (
+      <div className="math-display-wrap">
+        <div className="math-display" dangerouslySetInnerHTML={{ __html: html }} />
+        {actions?.explainFormula && (
+          <button
+            type="button"
+            className="formula-explain no-print"
+            onClick={() => actions.explainFormula(cleanExpr)}
+            title="Ask the tutor to explain this formula symbol by symbol"
+          >
+            🔍 Explain this formula
+          </button>
+        )}
+      </div>
+    )
+  }
+  return (
     <span className="math-inline" dangerouslySetInnerHTML={{ __html: html }} />
   )
 }
@@ -209,8 +332,20 @@ function parseMarkdownTable(lines, startIndex) {
   return { headers, rows, nextIndex: i }
 }
 
-export function LessonMarkdown({ content = '' }) {
-  const safeText = normalizeMathSource(content)
+export const LessonMarkdown = React.memo(function LessonMarkdown({ content = '' }) {
+  const actions = useContext(TutorActions)
+  // Parse once per (content, actions); a stable actions object keeps this cached between renders.
+  return useMemo(() => buildLessonBlocks(content, actions), [content, actions])
+})
+
+function buildLessonBlocks(content, actions) {
+  // Pull fenced code blocks out first, so math clean-up never touches code.
+  const codeBlocks = []
+  const withoutCode = String(content || '').replace(/```([\w+-]*)[^\n]*\n([\s\S]*?)```/g, (_, lang, code) => {
+    codeBlocks.push({ lang: lang || 'code', code: code.replace(/\n$/, '') })
+    return `\n@@CODE${codeBlocks.length - 1}@@\n`
+  })
+  const safeText = normalizeMathSource(withoutCode)
   const lines = safeText.split(/\r?\n/)
   const blocks = []
   let i = 0
@@ -219,8 +354,29 @@ export function LessonMarkdown({ content = '' }) {
     const line = lines[i]
     const trimmed = line.trim()
 
+    const codeRef = trimmed.match(/^@@CODE(\d+)@@$/)
+    if (codeRef) {
+      const cb = codeBlocks[Number(codeRef[1])]
+      blocks.push(
+        <div key={`code-${i}`} className="code-block">
+          <span className="code-lang">{cb.lang}</span>
+          <pre>
+            <code>{cb.code}</code>
+          </pre>
+        </div>
+      )
+      i += 1
+      continue
+    }
+
     if (!trimmed) {
       blocks.push(<div key={`sp-${i}`} className="md-spacer" />)
+      i += 1
+      continue
+    }
+
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push(<hr key={`hr-${i}`} className="md-hr" />)
       i += 1
       continue
     }
@@ -231,6 +387,7 @@ export function LessonMarkdown({ content = '' }) {
       i += 1
       while (i < lines.length) {
         const cur = lines[i].trim()
+        if (/^#{1,6}\s/.test(cur)) break // unclosed formula: stop before the next heading, never swallow it
         if (cur === '$$' || cur.endsWith('$$')) {
           if (cur.length > 2) mathLines.push(cur.slice(0, -2))
           i += 1
@@ -273,18 +430,53 @@ export function LessonMarkdown({ content = '' }) {
       }
     }
 
+    // A heading glued to a list marker ("4. ### Example 2", "- ## Summary") is still a heading.
+    const gluedHeading = trimmed.match(/^(?:\d{1,2}[.)]|[-*•])\s+(#{2,4})\s+(.+)$/)
+    if (gluedHeading) {
+      const Tag = `h${gluedHeading[1].length}`
+      blocks.push(<Tag key={`gh-${i}`}>{renderInlineMarkdown(gluedHeading[2])}</Tag>)
+      i += 1
+      continue
+    }
+
     if (trimmed.startsWith('#### ')) {
       blocks.push(<h4 key={`h4-${i}`}>{renderInlineMarkdown(trimmed.slice(5))}</h4>)
     } else if (trimmed.startsWith('### ')) {
       blocks.push(<h3 key={`h3-${i}`}>{renderInlineMarkdown(trimmed.slice(4))}</h3>)
     } else if (trimmed.startsWith('## ')) {
-      blocks.push(<h2 key={`h2-${i}`}>{renderInlineMarkdown(trimmed.slice(3))}</h2>)
+      const title = trimmed.slice(3)
+      const skip = /^(References|Did you know|What the sources)/i.test(title)
+      blocks.push(
+        <h2 key={`h2-${i}`} id={slugify(title)} data-section={title}>
+          {renderInlineMarkdown(title)}
+          {actions?.explainSection && !skip && (
+            <button
+              type="button"
+              className="explain-btn no-print"
+              onClick={() => actions.explainSection(title.replace(/[*$]/g, ''))}
+              title="Ask the tutor to explain this part again in simpler words"
+            >
+              💬 Explain simpler
+            </button>
+          )}
+        </h2>
+      )
     } else if (trimmed.startsWith('# ')) {
       blocks.push(<h1 key={`h1-${i}`}>{renderInlineMarkdown(trimmed.slice(2))}</h1>)
-    } else if (trimmed.startsWith('> ')) {
+    } else if (trimmed.startsWith('> ') || trimmed === '>') {
+      const text = trimmed.replace(/^>\s?/, '')
+      const kind = text.startsWith('💡')
+        ? 'key'
+        : text.startsWith('⚠')
+        ? 'warn'
+        : text.startsWith('🎯')
+        ? 'exam'
+        : text.startsWith('🌍')
+        ? 'real'
+        : 'note'
       blocks.push(
-        <blockquote key={`bq-${i}`} className="teacher-callout">
-          {renderInlineMarkdown(trimmed.slice(2))}
+        <blockquote key={`bq-${i}`} className={`teacher-callout callout-${kind}`}>
+          {renderInlineMarkdown(text)}
         </blockquote>
       )
     } else if (trimmed.startsWith('- ') || trimmed.startsWith('* ') || trimmed.startsWith('• ')) {
@@ -293,6 +485,20 @@ export function LessonMarkdown({ content = '' }) {
           <span className="bullet-dot">•</span>
           <div>{renderInlineMarkdown(trimmed.slice(2))}</div>
         </div>
+      )
+    } else if (/^\d{1,2}[.)]\s+/.test(trimmed)) {
+      const [, num, rest] = trimmed.match(/^(\d{1,2})[.)]\s+([\s\S]*)$/)
+      blocks.push(
+        <div key={`ol-${i}`} className="md-num">
+          <span className="num-badge">{num}</span>
+          <div>{renderInlineMarkdown(rest)}</div>
+        </div>
+      )
+    } else if (/^\*\*In words:?\*\*/i.test(trimmed)) {
+      blocks.push(
+        <p key={`iw-${i}`} className="md-para md-inwords">
+          {renderInlineMarkdown(trimmed)}
+        </p>
       )
     } else {
       blocks.push(
@@ -304,7 +510,22 @@ export function LessonMarkdown({ content = '' }) {
     i += 1
   }
 
-  return <div className="lesson-markdown">{blocks}</div>
+  // Group the lesson into chunks (one per "## " heading). Chunks off-screen are not drawn by the browser
+  // until you scroll near them (CSS content-visibility), which makes long lessons open much faster.
+  const chunks = []
+  blocks.forEach((b) => {
+    if (!chunks.length || (b && b.type === 'h2')) chunks.push([])
+    chunks[chunks.length - 1].push(b)
+  })
+  return (
+    <div className="lesson-markdown">
+      {chunks.map((c, i) => (
+        <div key={i} className="lesson-chunk">
+          {c}
+        </div>
+      ))}
+    </div>
+  )
 }
 
 /* Topic-Agnostic Visual Explorer */
@@ -422,7 +643,7 @@ function TopicVisualExplorer({ topicName, subjectName, onAskAboutStage }) {
 
     return (
       <div className="example-card">
-        <span className="eyebrow">CONCEPT & EXAMPLE BREAKDOWN • ANY TOPIC</span>
+        <span className="eyebrow">Break it down</span>
         <h4>Step-by-Step Learning Stages for {topicName}</h4>
         <div className="example-tabs">
           {stages.map((st, idx) => (
@@ -446,11 +667,11 @@ function TopicVisualExplorer({ topicName, subjectName, onAskAboutStage }) {
               style={{ height: '30px', padding: '0 10px', fontSize: '11.5px' }}
               onClick={() =>
                 onAskAboutStage(
-                  `Give me two concrete examples and a clear step-by-step breakdown for "${activeStage.label}" in ${topicName} (${subjectName}), ending with ONE Socratic question.`
+                  `Give me two concrete examples and a clear step-by-step breakdown for "${activeStage.label}" in ${topicName} (${subjectName}).`
                 )
               }
             >
-              Show Examples
+              Show me examples
             </button>
           )}
         </div>
@@ -470,7 +691,7 @@ function TopicVisualExplorer({ topicName, subjectName, onAskAboutStage }) {
 
   return (
     <div className="example-card">
-      <span className="eyebrow">VISUAL SANDBOX • SEE IT MOVE</span>
+      <span className="eyebrow">Play with it</span>
       <h4>
         {isNewtonRoot
           ? 'Tangent Explorer: f(x) = x² − 4 (Red = current guess, Green dashed = tangent line, Yellow = next x-intercept)'
@@ -509,39 +730,194 @@ function TopicVisualExplorer({ topicName, subjectName, onAskAboutStage }) {
   )
 }
 
+/* Popup shown as soon as a lesson is requested: quote -> facts -> "start reading" -> confetti */
+function LessonLaunchModal({ build, topic, quote, onStart, onClose }) {
+  const [factIdx, setFactIdx] = useState(0)
+  const facts = build.facts || []
+  const done = build.stage === 'done'
+  const canStart = build.sectionsReady > 0
+  const firedRef = useRef(false)
+
+  useEffect(() => {
+    if (facts.length < 2) return undefined
+    const timer = setInterval(() => setFactIdx((i) => i + 1), 6500)
+    return () => clearInterval(timer)
+  }, [facts.length])
+
+  useEffect(() => {
+    if (done && !firedRef.current) {
+      firedRef.current = true
+      try {
+        confetti({ particleCount: 140, spread: 75, origin: { y: 0.65 }, zIndex: 2000 })
+      } catch {
+        /* confetti is decoration only */
+      }
+    }
+  }, [done])
+
+  useEffect(() => {
+    const onKey = (e) => e.key === 'Escape' && onClose()
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  const researched = build.researchDone
+  const factsReady = facts.length > 0
+  const writing = build.total > 0
+  const pct = done
+    ? 100
+    : writing
+    ? Math.round(30 + (70 * Math.max(0, build.step - 1)) / Math.max(1, build.total))
+    : factsReady
+    ? 26
+    : researched
+    ? 18
+    : 6
+  const steps = build.cached
+    ? [{ label: 'Already in the library', state: 'done' }, { label: 'Ready instantly', state: done ? 'done' : 'active' }]
+    : [
+        { label: 'Reading Wikipedia and the web', state: researched ? 'done' : 'active' },
+        { label: 'Finding good YouTube videos', state: researched ? 'done' : 'active' },
+        { label: 'Collect key facts', state: factsReady ? 'done' : researched ? 'active' : 'todo' },
+        {
+          label: writing ? `Write lesson (${Math.min(build.step, build.total)}/${build.total})` : 'Write lesson',
+          state: done ? 'done' : writing ? 'active' : 'todo',
+        },
+      ]
+  const fact = facts.length ? facts[factIdx % facts.length] : null
+  const factSource = fact?.source ? build.sources?.[fact.source - 1] : null
+  const chips = [
+    ...(build.sources || []).map((s) => ({ key: s.url, label: s.source || 'Web', href: s.url, kind: 'web' })),
+    ...(build.videos || []).map((v) => ({ key: v.url, label: v.channel || 'YouTube', href: v.url, kind: 'video' })),
+  ]
+
+  return (
+    <div className="launch-overlay no-print" role="dialog" aria-modal="true" aria-label={`Building lesson on ${topic}`}>
+      <div className="launch-card">
+        <button type="button" className="launch-close" onClick={onClose} aria-label="Hide this">
+          ×
+        </button>
+
+        <div className="builder-top">
+          <div className={`builder-orb ${done ? 'is-done' : ''}`} aria-hidden="true">
+            <span className="builder-ring ring-1" />
+            <span className="builder-ring ring-2" />
+            <span className="builder-core">{done ? '✓' : '∑'}</span>
+          </div>
+          <div className="builder-headline">
+            <span className="eyebrow">
+              {done ? 'Your lesson is ready' : build.cached ? 'Ready straight away' : 'Putting your lesson together'}
+            </span>
+            <h3>{topic}</h3>
+            <p className="builder-label">
+              {done
+                ? [
+                    `${build.sectionsReady} sections`,
+                    `${build.sources?.length || 0} web source${build.sources?.length === 1 ? '' : 's'}`,
+                    `${build.videos?.length || 0} video${build.videos?.length === 1 ? '' : 's'}`,
+                  ].join(' • ')
+                : writing
+                ? `Writing: ${build.sectionLabel}…`
+                : build.label}
+            </p>
+          </div>
+        </div>
+
+        <div className="builder-progress">
+          <div className="builder-progress-fill" style={{ width: `${pct}%` }} />
+        </div>
+
+        <ol className="builder-steps">
+          {steps.map((st) => (
+            <li key={st.label} className={`builder-step ${st.state}`}>
+              <span className="step-dot">{st.state === 'done' ? '✓' : ''}</span>
+              {st.label}
+            </li>
+          ))}
+        </ol>
+
+        {fact ? (
+          <div className="fact-card" key={`f-${factIdx}`}>
+            <span className="fact-kicker">💡 Did you know? · {fact.title}</span>
+            <p>{renderInlineMarkdown(fact.fact)}</p>
+            <div className="fact-footer">
+              {factSource ? (
+                <a href={factSource.url} target="_blank" rel="noreferrer">
+                  Source: {factSource.source || factSource.title} ↗
+                </a>
+              ) : (
+                <span />
+              )}
+              {facts.length > 1 && (
+                <span className="fact-dots">
+                  {facts.map((_, i) => (
+                    <span key={i} className={i === factIdx % facts.length ? 'dot on' : 'dot'} />
+                  ))}
+                </span>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="fact-card quote-card" key="quote">
+            <span className="fact-kicker">While you wait</span>
+            <p>“{quote.text}”</p>
+            <div className="fact-footer">
+              <span className="quote-who">
+                — {quote.author}, <em>{quote.role}</em>
+              </span>
+              <span className="typing-dots" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+            </div>
+          </div>
+        )}
+
+        {chips.length > 0 && (
+          <div className="source-chips">
+            <span className="chips-label">Reading from:</span>
+            {chips.map((c, i) => (
+              <a
+                key={c.key}
+                href={c.href}
+                target="_blank"
+                rel="noreferrer"
+                className={`source-chip ${c.kind}`}
+                style={{ animationDelay: `${i * 120}ms` }}
+              >
+                {c.kind === 'video' ? '▶ ' : '🔗 '}
+                {c.label}
+              </a>
+            ))}
+          </div>
+        )}
+
+        <div className="launch-actions">
+          <button type="button" className="primary-btn launch-start" disabled={!canStart} onClick={onStart}>
+            {done ? 'Open my lesson →' : canStart ? 'Start reading →' : 'Writing the first part…'}
+          </button>
+          {!done && canStart && <span className="launch-hint">The rest will keep coming in while you read.</span>}
+        </div>
+
+        {build.warnings?.length > 0 && (
+          <p className="builder-warning">
+            {build.warnings.length === 1 ? 'One part' : `${build.warnings.length} parts`} didn’t load this time:{' '}
+            {build.warnings.map((w) => (w.length > 60 ? 'one section' : `“${w}”`)).join(', ')}. Everything else is fine. Tap
+            “Write a new version” in a few minutes to get the full lesson.
+          </p>
+        )}
+      </div>
+    </div>
+  )
+}
+
 const STARTER_TOPICS = [
   { label: 'Binary Search Trees', subject: 'Computer Science' },
   { label: 'Photosynthesis', subject: 'Biology' },
   { label: 'Supply and Demand', subject: 'Economics' },
   { label: 'Quadratic Equations', subject: 'Mathematics' },
   { label: "Newton's Laws of Motion", subject: 'Physics' },
-]
-
-const CONCEPT_MAP_NODES = [
-  {
-    id: 'foundations',
-    title: 'Core Definitions & First Principles',
-    prereq: 'Subject Foundations',
-    topicKey: 'First Principles and Core Definitions',
-  },
-  {
-    id: 'mechanisms',
-    title: 'Key Mechanisms & Step-by-Step Rules',
-    prereq: 'Core Definitions & First Principles',
-    topicKey: 'Step-by-Step Problem Solving',
-  },
-  {
-    id: 'edge_cases',
-    title: 'Boundary Conditions & Common Pitfalls',
-    prereq: 'Key Mechanisms & Step-by-Step Rules',
-    topicKey: 'Edge Cases and Error Analysis',
-  },
-  {
-    id: 'transfer',
-    title: 'Applied Transfer & Synthesis',
-    prereq: 'Boundary Conditions & Common Pitfalls',
-    topicKey: 'Applied Problem Solving',
-  },
 ]
 
 const CURRICULUM_COURSES = [
@@ -692,6 +1068,8 @@ const SUBJECT_CENTER_SYMBOLS = {
   Chemistry: ['⌬', '⇌', 'pH', 'e⁻', 'ΔH', 'mol'],
   Biology: ['🧬', 'ATP', 'O₂', '⇄', '✦', '≈'],
   Economics: ['ΔQ', 'P*', 'MR', '∑', '≈', '✦'],
+  English: ['Aa', '“ ”', '¶', '✍', 'ABC', '?!'],
+  'Data Science': ['μ', 'σ', 'ŷ', 'R²', '∑', 'df'],
   General: ['✦', '∑', 'π', 'λ', '⚛', '∞'],
 }
 
@@ -741,6 +1119,12 @@ const SCHOLAR_QUOTES = [
 function inferSubjectFromTopic(rawTopic = '', fallbackSubject = 'General') {
   const t = String(rawTopic || '').toLowerCase()
   if (!t.trim()) return fallbackSubject
+  if (/\b(english|grammar|essay|comprehension|literature|poem|poetry|novel|tenses?|vocabulary|figures? of speech|concord|letter writing|summary writing|idioms?|phonetics|punctuation)\b/.test(t)) {
+    return 'English'
+  }
+  if (/\b(data science|pandas|numpy|dataset|regression|statistics|statistical|probability distribution|hypothesis test|machine learning|visuali[sz]ation|standard deviation)\b/.test(t)) {
+    return 'Data Science'
+  }
   if (/\b(csc|cos|algorithm|tree|graph|sort|stack|queue|os|operating|ai|machine learning|code|python|java|binary|database|network)\b/.test(t)) {
     return 'Computer Science'
   }
@@ -756,7 +1140,7 @@ function inferSubjectFromTopic(rawTopic = '', fallbackSubject = 'General') {
   if (/\b(econ|supply|demand|inflation|gdp|market|elasticity|trade|fiscal)\b/.test(t)) {
     return 'Economics'
   }
-  if (/\b(mth|math|bisection|newton's method|newton method|integral|integrat|simpson|derivative|matrix|calculus|algebra|trigonometry|quadratic|root)\b/.test(t)) {
+  if (/\b(mth|math|series|taylor|maclaurin|limit|sequence|bisection|newton's method|newton method|integral|integrat|simpson|derivative|matrix|calculus|algebra|trigonometry|quadratic|root)\b/.test(t)) {
     return 'Mathematics'
   }
   return fallbackSubject
@@ -905,8 +1289,234 @@ function buildTopicWorkedExamples(topicName, subjectName) {
   ]
 }
 
+/* A tab is built the first time it is opened and then kept (just hidden) when you leave it,
+   so going back to a long lesson is instant instead of rebuilding every formula. */
+const KeepAlive = React.memo(KeepAliveInner, (prev, next) => !prev.active && !next.active)
+
+function KeepAliveInner({ active, render }) {
+  const [seen, setSeen] = useState(active)
+  useEffect(() => {
+    if (active) setSeen(true)
+  }, [active])
+  if (!seen && !active) return null
+  return (
+    <div className={active ? 'page-stage' : undefined} hidden={!active}>
+      {render()}
+    </div>
+  )
+}
+
+const SUBJECT_CHOICES = [
+  'Mathematics', 'Further Mathematics', 'Statistics', 'Physics', 'Chemistry', 'Biology', 'Agricultural Science',
+  'Geography', 'Economics', 'Accounting', 'Commerce', 'Government', 'History', 'Literature in English',
+  'English Language', 'Computer Science', 'Data Science', 'Engineering', 'Medicine & Health', 'Law',
+  'Christian Religious Studies', 'Islamic Religious Studies', 'Civic Education', 'French',
+]
+
+const NAV_LABELS = {
+  Curriculum: 'Courses',
+  Explore: 'Lesson',
+  'Exam & Planner': 'Exam Prep',
+  Topics: 'My Notes',
+}
+
+const LEVEL_XP = 200
+const LEVEL_NAMES = ['Curious Starter', 'Steady Learner', 'Sharp Thinker', 'Problem Solver', 'Topic Master', 'Scholar', 'Professor']
+
+// Counts consecutive days the student opened StudyPilot (stored in this browser).
+function updateDailyStreak() {
+  try {
+    const today = new Date().toISOString().slice(0, 10)
+    const last = window.localStorage.getItem('studypilot_last_day')
+    let streak = Number(window.localStorage.getItem('studypilot_streak') || 0)
+    try {
+      const days = JSON.parse(window.localStorage.getItem('studypilot_days') || '[]')
+      if (!days.includes(today)) window.localStorage.setItem('studypilot_days', JSON.stringify([...days, today].slice(-400)))
+    } catch {
+      /* ignore */
+    }
+    if (last !== today) {
+      const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10)
+      streak = last === yesterday ? streak + 1 : 1
+      window.localStorage.setItem('studypilot_last_day', today)
+      window.localStorage.setItem('studypilot_streak', String(streak))
+    }
+    return Math.max(1, streak)
+  } catch {
+    return 1
+  }
+}
+
+/* Click-to-play YouTube: shows a light thumbnail; the heavy player loads only when tapped. */
+function LiteYouTube({ id, title }) {
+  const [playing, setPlaying] = useState(false)
+  if (playing) {
+    return (
+      <div className="lite-yt playing">
+        <iframe
+          src={`https://www.youtube-nocookie.com/embed/${id}?autoplay=1`}
+          title={title}
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+          allowFullScreen
+        />
+      </div>
+    )
+  }
+  return (
+    <button type="button" className="lite-yt" onClick={() => setPlaying(true)} aria-label={`Play video: ${title}`}>
+      <img src={`https://i.ytimg.com/vi/${id}/hqdefault.jpg`} alt="" loading="lazy" />
+      <span className="lite-yt-play">▶</span>
+    </button>
+  )
+}
+
+/* Lesson contents sidebar: jump to sections, see what you've read, reading progress, next section. */
+function LessonToc({ content, building }) {
+  const sections = useMemo(
+    () =>
+      String(content || '')
+        .split(/\r?\n/)
+        .filter((l) => /^##\s+/.test(l.trim()))
+        .map((l) => l.trim().replace(/^##\s+/, ''))
+        .map((title) => ({ title: title.replace(/[*$`]/g, ''), id: slugify(title) })),
+    [content]
+  )
+  const [activeId, setActiveId] = useState('')
+  const [read, setRead] = useState({})
+  const [progress, setProgress] = useState(0)
+  const [open, setOpen] = useState(false)
+
+  useEffect(() => {
+    const heads = sections.map((s) => document.getElementById(s.id)).filter(Boolean)
+    if (!heads.length) return undefined
+    const obs = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((e) => {
+          if (e.isIntersecting) {
+            setActiveId(e.target.id)
+            setRead((r) => (r[e.target.id] ? r : { ...r, [e.target.id]: true }))
+          }
+        })
+      },
+      { rootMargin: '0px 0px -65% 0px' }
+    )
+    heads.forEach((h) => obs.observe(h))
+    return () => obs.disconnect()
+  }, [sections])
+
+  useEffect(() => {
+    let raf = 0
+    const onScroll = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(() => {
+        const el = document.querySelector('.reader-main')
+        if (!el) return
+        const rect = el.getBoundingClientRect()
+        const total = rect.height - window.innerHeight
+        setProgress(total > 0 ? Math.min(1, Math.max(0, -rect.top / total)) : 1)
+      })
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    onScroll()
+    return () => {
+      window.removeEventListener('scroll', onScroll)
+      cancelAnimationFrame(raf)
+    }
+  }, [content])
+
+  const go = (id) => {
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    setOpen(false)
+  }
+  const idx = sections.findIndex((s) => s.id === activeId)
+  const next = sections[idx + 1]
+  const readCount = sections.filter((s) => read[s.id]).length
+
+  if (!sections.length) return null
+  return (
+    <>
+      <div className="reading-progress no-print" aria-hidden="true">
+        <div style={{ transform: `scaleX(${progress})` }} />
+      </div>
+      <aside className={`lesson-toc no-print ${open ? 'open' : ''}`}>
+        <button type="button" className="toc-toggle" onClick={() => setOpen((o) => !o)}>
+          📑 Contents · {readCount}/{sections.length} read
+        </button>
+        <nav className="toc-list">
+          {sections.map((s, i) => (
+            <button
+              key={s.id + i}
+              type="button"
+              className={`toc-item ${s.id === activeId ? 'active' : ''} ${read[s.id] ? 'read' : ''}`}
+              onClick={() => go(s.id)}
+            >
+              <span className="toc-dot">{read[s.id] ? '✓' : i + 1}</span>
+              <span className="toc-title">{s.title}</span>
+            </button>
+          ))}
+          {building && <div className="toc-writing">More coming…</div>}
+        </nav>
+        {next && (
+          <button type="button" className="primary-btn toc-next" onClick={() => go(next.id)}>
+            Next: {next.title.length > 28 ? `${next.title.slice(0, 28)}…` : next.title} →
+          </button>
+        )}
+      </aside>
+    </>
+  )
+}
+
+const ORB_SUBJECTS = ['General', 'Mathematics', 'English', 'Data Science', 'Computer Science', 'Physics', 'Chemistry', 'Biology', 'Economics']
+
+/* The animated subject symbol has its OWN timer, so it no longer re-draws the whole app every 2 seconds. */
+function useOrbTicker(ms = 2200) {
+  const [idx, setIdx] = useState(0)
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!document.hidden) setIdx((p) => p + 1)
+    }, ms)
+    return () => clearInterval(timer)
+  }, [ms])
+  const subject = ORB_SUBJECTS[Math.floor(idx / 2) % ORB_SUBJECTS.length]
+  const symbols = SUBJECT_CENTER_SYMBOLS[subject] || SUBJECT_CENTER_SYMBOLS.General
+  return { idx, setIdx, subject, symbol: symbols[idx % symbols.length] }
+}
+
+function BrandMark() {
+  const { symbol } = useOrbTicker(3000)
+  return <div className="brand-mark">{symbol}</div>
+}
+
+function AliveOrb() {
+  const { subject, symbol, setIdx } = useOrbTicker(2200)
+  return (
+    <div className="alive-orb-stage" onClick={() => setIdx((p) => p + 1)} title="Tap me">
+      <div className="orbit-track track-outer">
+        {ORB_RING_SYMBOLS.slice(0, 8).map((sym, idx) => (
+          <span key={`o-${sym}`} className="orbit-satellite" style={{ '--i': idx, '--total': 8 }}>
+            {sym}
+          </span>
+        ))}
+      </div>
+      <div className="orbit-track track-inner">
+        {ORB_RING_SYMBOLS.slice(8, 14).map((sym, idx) => (
+          <span key={`i-${sym}`} className="orbit-satellite inner-sat" style={{ '--i': idx, '--total': 6 }}>
+            {sym}
+          </span>
+        ))}
+      </div>
+      <div className="alive-orb">
+        <span className="orb-symbol" key={`${subject}-${symbol}`}>
+          {symbol}
+        </span>
+        <span className="orb-caption">{subject}</span>
+      </div>
+    </div>
+  )
+}
+
 function StudyPilotWorkspace() {
-  const [sid] = useState('student-default')
+  const [sid] = useState(getOrCreateStudentId)
   const [page, setPage] = useState('Home')
   const [subject, setSubject] = useState('General')
   const [educationLevel, setEducationLevel] = useState('University / College (100L–400L)')
@@ -924,18 +1534,67 @@ function StudyPilotWorkspace() {
   const [topicQuery, setTopicQuery] = useState('')
   const [topic, setTopic] = useState('')
   const [topicFact, setTopicFact] = useState('')
-  const [notes, setNotes] = useState('')
-  const [uploadedFilename, setUploadedFilename] = useState('')
+  const [notes, setNotes] = useState(() => {
+    try {
+      return window.localStorage.getItem('studypilot_notes') || ''
+    } catch {
+      return ''
+    }
+  })
+  const [uploadedFilename, setUploadedFilename] = useState(() => {
+    try {
+      return window.localStorage.getItem('studypilot_notes_file') || ''
+    } catch {
+      return ''
+    }
+  })
   const [topicsList, setTopicsList] = useState([])
   const [lesson, setLesson] = useState('')
   const [topicPack, setTopicPack] = useState(null)
+  const [packStatus, setPackStatus] = useState('idle') // idle | loading | ready | failed
+  const EMPTY_BUILD = {
+    active: false,
+    stage: '',
+    label: '',
+    facts: [],
+    sources: [],
+    videos: [],
+    researchDone: false,
+    step: 0,
+    total: 0,
+    sectionLabel: '',
+    warnings: [],
+    sectionsReady: 0,
+    cached: false,
+  }
+  const [build, setBuild] = useState(EMPTY_BUILD)
+  const [launchOpen, setLaunchOpen] = useState(false)
+  const [launchQuoteIdx, setLaunchQuoteIdx] = useState(0)
+  const [lessonLength, setLessonLength] = useState('full')
+  const abortRef = useRef(null)
   const [exploreResult, setExploreResult] = useState(null)
   const [sources, setSources] = useState([])
   const [videos, setVideos] = useState([])
   const [chat, setChat] = useState([])
   const [question, setQuestion] = useState('')
   const [progress, setProgress] = useState([])
-  const [xp, setXp] = useState(0)
+  const [xp, setXp] = useState(() => {
+    try {
+      return Number(window.localStorage.getItem('studypilot_xp') || 0)
+    } catch {
+      return 0
+    }
+  })
+  const [xpToasts, setXpToasts] = useState([])
+  const [streak] = useState(() => updateDailyStreak())
+  const [theme, setTheme] = useState(() => {
+    try {
+      return window.localStorage.getItem('studypilot_theme') || 'light'
+    } catch {
+      return 'light'
+    }
+  })
+  const [exploreTab, setExploreTab] = useState('lesson')
 
   const [studentModel, setStudentModel] = useState({
     progress: [],
@@ -963,11 +1622,6 @@ function StudyPilotWorkspace() {
   const [transferConfidence, setTransferConfidence] = useState(3)
   const [transferFeedback, setTransferFeedback] = useState(null)
 
-  const [examDate, setExamDate] = useState('2026-12-18')
-  const [dailyMinutes, setDailyMinutes] = useState(45)
-  const [examModeActive, setExamModeActive] = useState(false)
-  const [examAnswers, setExamAnswers] = useState({})
-  const [examSubmitted, setExamSubmitted] = useState(false)
 
   const [cramMode, setCramMode] = useState(false)
   const [speaking, setSpeaking] = useState(false)
@@ -986,7 +1640,6 @@ function StudyPilotWorkspace() {
   const [teacherPaceMode, setTeacherPaceMode] = useState(false)
 
   const [quoteIdx, setQuoteIdx] = useState(0)
-  const [orbIdx, setOrbIdx] = useState(0)
 
   const [busy, setBusy] = useState(false)
   const [busyLabel, setBusyLabel] = useState('')
@@ -994,18 +1647,7 @@ function StudyPilotWorkspace() {
 
   const inputRef = useRef(null)
 
-  const orbSubjects = ['General', 'Mathematics', 'Computer Science', 'Physics', 'Chemistry', 'Biology', 'Economics']
-  const orbSubject = orbSubjects[Math.floor(orbIdx / 2) % orbSubjects.length]
-  const centerSymbols = SUBJECT_CENTER_SYMBOLS[orbSubject] || SUBJECT_CENTER_SYMBOLS.General
-  const activeSymbol = centerSymbols[orbIdx % centerSymbols.length]
   const activeQuote = SCHOLAR_QUOTES[quoteIdx % SCHOLAR_QUOTES.length]
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setOrbIdx((prev) => prev + 1)
-    }, 2200)
-    return () => clearInterval(timer)
-  }, [])
 
   useEffect(() => {
     return () => {
@@ -1015,9 +1657,47 @@ function StudyPilotWorkspace() {
     }
   }, [])
 
-  function addXp(pts) {
-    setXp((prev) => prev + pts)
+  function addXp(pts, reason = '') {
+    const points = Math.round(Number(pts) || 0)
+    if (!points) return
+    setXp((prev) => {
+      const next = prev + points
+      try {
+        window.localStorage.setItem('studypilot_xp', String(next))
+      } catch {
+        /* private mode */
+      }
+      if (Math.floor(next / LEVEL_XP) > Math.floor(prev / LEVEL_XP)) {
+        try {
+          confetti({ particleCount: 90, spread: 70, origin: { y: 0.3 }, zIndex: 2000 })
+        } catch {
+          /* decoration */
+        }
+      }
+      return next
+    })
+    const id = Date.now() + Math.random()
+    setXpToasts((t) => [...t.slice(-3), { id, text: `+${points} XP${reason ? ` · ${reason}` : ''}` }])
+    setTimeout(() => setXpToasts((t) => t.filter((x) => x.id !== id)), 2200)
   }
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('studypilot_notes', notes.slice(0, 400000))
+      window.localStorage.setItem('studypilot_notes_file', notes ? uploadedFilename : '')
+    } catch {
+      /* storage full: notes still work for this visit */
+    }
+  }, [notes, uploadedFilename])
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('studypilot_theme', theme)
+    } catch {
+      /* private mode */
+    }
+    document.documentElement.dataset.theme = theme
+  }, [theme])
 
   function recordWeakSpot(label) {
     setWeakSpots((prev) => (prev.includes(label) ? prev : [...prev, label]))
@@ -1046,7 +1726,8 @@ function StudyPilotWorkspace() {
   }
 
   function handleDownloadPdf() {
-    window.print()
+    setExploreTab('lesson')
+    setTimeout(() => window.print(), 350)
   }
 
   async function refresh() {
@@ -1109,14 +1790,8 @@ function StudyPilotWorkspace() {
     }
   }
 
-  useEffect(() => {
-    const trimmed = topicQuery.trim()
-    if (trimmed.length < 3) return
-    const timer = setTimeout(() => {
-      primeTopicFact(trimmed, inferSubjectFromTopic(trimmed, subject))
-    }, 450)
-    return () => clearTimeout(timer)
-  }, [topicQuery])
+  // NOTE: the topic fact used to be fetched on every pause while typing, which burned
+  // Groq quota before the lesson even started. It is now fetched once in startTopicDirect.
 
   async function run(fn, label = 'Working…') {
     setBusy(true)
@@ -1125,7 +1800,7 @@ function StudyPilotWorkspace() {
     try {
       return await fn()
     } catch (err) {
-      const msg = err?.message || 'Something went wrong while contacting the server.'
+      const msg = err?.message || 'We couldn’t reach the server. Check your internet and try again.'
       setErrorMsg(msg)
       return null
     } finally {
@@ -1174,87 +1849,161 @@ function StudyPilotWorkspace() {
     targetTopic,
     targetSubject = subject,
     nextPage = 'Explore',
-    extraInstruction = ''
+    extraInstruction = '',
+    options = {}
   ) {
     const clean = cleanTopicTitle(targetTopic)
     if (!clean) {
-      setErrorMsg('Please type a topic before pressing Enter or clicking Explore.')
+      setErrorMsg('Type a topic first.')
       inputRef.current?.focus()
       return
     }
 
-    const effectiveSubject = inferSubjectFromTopic(clean, targetSubject || subject)
+    let effectiveSubject = inferSubjectFromTopic(clean, targetSubject || subject)
     setSubject(effectiveSubject)
     setTopic(clean)
     setTopicQuery(clean)
     setThreeLevelsData(null)
     setTopicPack(null)
 
+    // Stop any lesson that is still being built for a previous topic.
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+
+    setLesson('')
+    setSources([])
+    setVideos([])
+    setTopicFact('')
+    setExploreResult({ topic: clean, explanation: '', sources: [], videos: [] })
+    setBuild({ ...EMPTY_BUILD, active: true, stage: 'research', label: 'Starting…' })
+    setLaunchQuoteIdx(Math.floor(Math.random() * SCHOLAR_QUOTES.length))
+    setLaunchOpen(true)
+    setExploreTab('lesson')
+    setChat([])
+    hydrateSolvedQuestionsFor(clean)
+    setPage(nextPage)
+
     await run(async () => {
-      // Load the core lesson + web/video sources first so the student gets their lesson fast
-      const d = await request(
-        '/api/learn-topic',
-        json({
-          topic: clean,
-          subject: effectiveSubject,
-          education_level: educationLevel,
-          level,
-          teaching_style: teachingStyle,
-          learner_context: buildTeacherPromptContext(extraInstruction),
-          student_id: sid,
-        }),
-        sid
-      )
+      let resolvedTopic = clean
+      let text = ''
+      let streamError = null
 
-      const normalized = normalizeMathSource(d?.explanation || '')
-      const resolvedTopic = cleanTopicTitle(d?.topic || clean)
-      const fetchedSources = Array.isArray(d?.sources) ? d.sources : []
-      const fetchedVideos = Array.isArray(d?.videos) ? d.videos : []
+      try {
+        await streamRequest(
+          '/api/learn-topic-stream',
+          {
+            topic: clean,
+            subject: effectiveSubject,
+            education_level: educationLevel,
+            level,
+            teaching_style: teachingStyle,
+            learner_context: buildTeacherPromptContext(extraInstruction),
+            student_id: sid,
+            length: lessonLength,
+            notes,
+            force: Boolean(options.force),
+          },
+          sid,
+          (ev) => {
+            if (controller.signal.aborted) return
+            switch (ev.type) {
+              case 'stage':
+                setBuild((b) => ({ ...b, stage: ev.stage, label: ev.label }))
+                break
+              case 'topic':
+                resolvedTopic = cleanTopicTitle(ev.topic || clean)
+                if (ev.subject && ev.subject !== 'General') {
+                  // the server worked out the real subject (e.g. "Newton-Raphson" -> Mathematics)
+                  effectiveSubject = ev.subject
+                  setSubject(ev.subject)
+                }
+                setTopic(resolvedTopic)
+                setTopicQuery(resolvedTopic)
+                setExploreResult((prev) => ({ ...(prev || {}), topic: resolvedTopic }))
+                break
+              case 'research': {
+                const src = Array.isArray(ev.sources) ? ev.sources : []
+                const vids = Array.isArray(ev.videos) ? ev.videos : []
+                setSources(src)
+                setVideos(vids)
+                setExploreResult((prev) => ({ ...(prev || {}), sources: src, videos: vids }))
+                setBuild((b) => ({ ...b, sources: src, videos: vids, researchDone: true }))
+                break
+              }
+              case 'facts': {
+                const facts = Array.isArray(ev.facts) ? ev.facts : []
+                setBuild((b) => ({ ...b, facts }))
+                if (facts[0]) setTopicFact(facts.slice(0, 2).map((f) => f.fact).join(' '))
+                break
+              }
+              case 'progress':
+                setBuild((b) => ({ ...b, step: ev.step, total: ev.total, sectionLabel: ev.label }))
+                break
+              case 'cached':
+                setBuild((b) => ({ ...b, cached: true }))
+                break
+              case 'section':
+                setBuild((b) => ({ ...b, sectionsReady: b.sectionsReady + 1 }))
+                text = text ? `${text}\n\n${ev.markdown}` : ev.markdown
+                setLesson(normalizeMathSource(text))
+                setExploreResult((prev) => ({ ...(prev || {}), explanation: normalizeMathSource(text) }))
+                break
+              case 'warning':
+                if (ev.debug) console.warn('[StudyPilot] section problem:', ev.debug)
+                setBuild((b) => ({ ...b, warnings: [...b.warnings, ev.section || ev.detail] }))
+                break
+              case 'error':
+                if (ev.debug) console.warn('[StudyPilot] lesson problem:', ev.debug)
+                streamError = ev.detail
+                break
+              default:
+                break
+            }
+          },
+          controller.signal
+        )
+      } catch (err) {
+        if (err?.name === 'AbortError') return
+        throw err
+      }
+      if (controller.signal.aborted) return
+      if (streamError) {
+        setBuild((b) => ({ ...b, active: false }))
+        setLaunchOpen(false)
+        throw new Error(streamError)
+      }
+      setBuild((b) => ({ ...b, stage: 'done', label: 'Lesson ready' }))
 
-      setExploreResult({
-        ...(d || {}),
-        topic: resolvedTopic,
-        explanation: normalized,
-        sources: fetchedSources,
-        videos: fetchedVideos,
-      })
-      setLesson(normalized)
-      setSources(fetchedSources)
-      setVideos(fetchedVideos)
-      setChat([])
-      hydrateSolvedQuestionsFor(resolvedTopic)
-      setPage(nextPage)
+      // Fetch the supplementary AI content in the background, ONE AFTER ANOTHER.
+      // Running these at the same time as each other used to blow Groq's per-minute token limit.
+      setPackStatus('loading')
+      ;(async () => {
+        try {
+          const res = await request(
+            '/api/topic-pack',
+            json({ topic: resolvedTopic, subject: effectiveSubject, education_level: educationLevel, notes }),
+            sid
+          )
+          const hasContent = res?.pack && Object.keys(res.pack).some((k) => !['topic', 'verified'].includes(k))
+          if (hasContent) setTopicPack({ ...res.pack, topic: resolvedTopic })
+          setPackStatus(hasContent ? 'ready' : 'failed')
+        } catch {
+          setPackStatus('failed')
+        }
+        try {
+          const res = await request(
+            '/api/three-levels',
+            json({ topic: resolvedTopic, subject: effectiveSubject, education_level: educationLevel, notes }),
+            sid
+          )
+          if (res?.levels) setThreeLevelsData(res.levels)
+        } catch {
+          /* keep defaults */
+        }
+      })()
 
-      // Fetch supplementary pack, 3-level view, and progress in the background without blocking navigation
       Promise.all([
-        request(
-          '/api/three-levels',
-          json({
-            topic: resolvedTopic,
-            subject: effectiveSubject,
-            education_level: educationLevel,
-            notes,
-          }),
-          sid
-        )
-          .then((res) => {
-            if (res?.levels) setThreeLevelsData(res.levels)
-          })
-          .catch(() => null),
-        request(
-          '/api/topic-pack',
-          json({
-            topic: resolvedTopic,
-            subject: effectiveSubject,
-            education_level: educationLevel,
-            notes,
-          }),
-          sid
-        )
-          .then((res) => {
-            if (res?.pack) setTopicPack({ ...res.pack, topic: resolvedTopic })
-          })
-          .catch(() => null),
         request(
           '/api/progress',
           json({
@@ -1272,7 +2021,7 @@ function StudyPilotWorkspace() {
           })
           .catch(() => null),
       ])
-    }, `Building lesson & video sources for "${clean}"…`)
+    }, `Writing your lesson on "${clean}"…`)
   }
 
   async function handleSelectExplainMode(mode) {
@@ -1316,8 +2065,8 @@ function StudyPilotWorkspace() {
     setPracticeResult({
       isCorrect,
       message: isCorrect
-        ? `Correct! Confidence ${confidenceRating}/5 matched your answer—solid calibration. ${practiceItem.explain || ''}`
-        : `Misconception detected (Confidence ${confidenceRating}/5): ${practiceItem.misconceptionDetail} ${practiceItem.explain || ''}`,
+        ? `Correct! ${practiceItem.explain || ''}`
+        : `Not quite. ${practiceItem.misconceptionDetail} ${practiceItem.explain || ''}`,
     })
     if (isCorrect) addXp(15)
     else recordWeakSpot(`${currentTopicTitle}: ${practiceItem.misconceptionTag}`)
@@ -1354,7 +2103,7 @@ function StudyPilotWorkspace() {
       if (res?.evaluation) setTeachBackEval(res.evaluation)
       if (res?.student_model) setStudentModel(res.student_model)
       addXp(25)
-    }, 'Grading your teach-back explanation…')
+    }, 'Reading your explanation…')
   }
 
   async function handleSubmitTransfer(idx) {
@@ -1363,8 +2112,8 @@ function StudyPilotWorkspace() {
     setTransferFeedback({
       isCorrect,
       text: isCorrect
-        ? `Transfer Verified! ${blueprintPack.transferQuestion.explain}`
-        : `Misconception Flagged: ${blueprintPack.transferQuestion.misconceptionDetail}`,
+        ? `Nice, you got it! ${blueprintPack.transferQuestion.explain}`
+        : `Not quite: ${blueprintPack.transferQuestion.misconceptionDetail}`,
     })
     if (isCorrect) addXp(20)
     else recordWeakSpot(`${currentTopicTitle} (Transfer Application)`)
@@ -1417,7 +2166,7 @@ function StudyPilotWorkspace() {
       )
       setTopicsList(Array.isArray(d?.topics) ? d.topics : [])
       setPage('Topics')
-    }, 'Extracting cited study topics…')
+    }, 'Finding the topics in your notes…')
   }
 
   async function handleFileUpload(e) {
@@ -1433,7 +2182,7 @@ function StudyPilotWorkspace() {
       setUploadedFilename(d?.filename || file.name)
       setTopicsList(Array.isArray(d?.topics) ? d.topics : [])
       setPage('Topics')
-    }, `Analyzing ${file.name}…`)
+    }, `Reading ${file.name}…`)
   }
 
   async function handleSendChat(e, customQuestion = null) {
@@ -1463,7 +2212,7 @@ function StudyPilotWorkspace() {
       )
       setChat([...nextHistory, { role: 'assistant', content: normalizeMathSource(d?.reply || '') }])
       addXp(10)
-    }, 'Socratic teacher is guiding you through this step…')
+    }, 'Thinking…')
   }
 
   async function handleResetPrivacyData() {
@@ -1477,11 +2226,53 @@ function StudyPilotWorkspace() {
       setProgress([])
       setWeakSpots([])
       setXp(0)
-    }, 'Clearing personal student records…')
+    }, 'Deleting your data…')
   }
 
   const currentLessonText = lesson || exploreResult?.explanation || ''
+  const apiPost = (path, body) => request(path, json(body), sid)
+  const renderLessonMarkdown = (md) => <LessonMarkdown content={md} />
+  const openLesson = (name) => {
+    const t = String(name || '').trim()
+    if (t) startTopicDirect(t, inferSubjectFromTopic(t, subject), 'Explore')
+  }
+  const myTopics = Array.from(
+    new Set([topic, ...(studentModel.progress || progress || []).map((p) => p.topic)].filter((t) => t && !/^Topic Lesson$/.test(t)))
+  ).slice(0, 12)
+  const myWeakTopics = Array.from(
+    new Set([
+      ...(studentModel.misconceptions || []).map((m) => m.topic),
+      ...loadJSON('studypilot_exams', []).flatMap((e) => e.weak || []),
+      ...(studentModel.progress || []).filter((p) => Number(p.score ?? 0) < 45).map((p) => p.topic),
+    ].filter(Boolean))
+  ).slice(0, 8)
+  const labSim = useMemo(() => pickSimulation(topic || exploreResult?.topic || '', subject), [topic, exploreResult?.topic, subject])
   const currentTopicTitle = cleanTopicTitle(exploreResult?.topic || topic || 'Topic Lesson')
+  const tutorActionsLatest = {
+    explainSection: (title) =>
+      handleSendChat(
+        null,
+        `Explain the "${title}" part of my ${currentTopicTitle} lesson again in much simpler words, as if I am seeing it for the first time. ` +
+          'Use one small example with real numbers (or real sentences/code if it is not maths), explain every symbol or term in plain words, ' +
+          'show every step without skipping, then ask me ONE quick question to check that I understood.'
+      ),
+    explainFormula: (expr) =>
+      handleSendChat(
+        null,
+        `Explain this formula from my ${currentTopicTitle} lesson symbol by symbol in plain words: $$${expr}$$ ` +
+          'Tell me what each symbol means, read the whole formula out as a normal sentence, then plug in simple numbers and calculate it step by step.'
+      ),
+  }
+  const tutorActionsRef = useRef(tutorActionsLatest)
+  tutorActionsRef.current = tutorActionsLatest
+  // A stable object: lesson text is not re-processed every time the page re-renders.
+  const tutorActions = useMemo(
+    () => ({
+      explainSection: (title) => tutorActionsRef.current.explainSection(title),
+      explainFormula: (expr) => tutorActionsRef.current.explainFormula(expr),
+    }),
+    []
+  )
   const activeSources = sources.length > 0 ? sources : exploreResult?.sources || []
   const activeVideos = videos.length > 0 ? videos : exploreResult?.videos || []
 
@@ -1555,16 +2346,18 @@ function StudyPilotWorkspace() {
   })
 
   return (
-    <div className={`app-shell ${busy ? 'is-pulsing' : ''}`}>
+    <div className={`app-shell theme-${theme} ${busy ? 'is-pulsing' : ''}`}>
       <div className="ambient-glow glow-a" aria-hidden="true" />
       <div className="ambient-glow glow-b" aria-hidden="true" />
 
+      <FeedbackButton apiPost={apiPost} sid={sid} page={page} topic={topic} educationLevel={educationLevel} />
+
       <header className="top-bar no-print">
         <div className="brand-block" onClick={() => setPage('Home')}>
-          <div className="brand-mark">{activeSymbol}</div>
+          <BrandMark />
           <div>
-            <div className="brand-title">StudyPilot AI v2</div>
-            <div className="brand-sub">All-Subject • Socratic • Video-Backed</div>
+            <div className="brand-title">StudyPilot</div>
+            <div className="brand-sub">Learn it properly, one step at a time</div>
           </div>
         </div>
 
@@ -1576,7 +2369,7 @@ function StudyPilotWorkspace() {
               className={page === tab ? 'nav-btn active' : 'nav-btn'}
               onClick={() => setPage(tab)}
             >
-              {tab}
+              {NAV_LABELS[tab] || tab}
               {tab === 'Topics' && topicsList.length > 0 && (
                 <span className="nav-badge">{topicsList.length}</span>
               )}
@@ -1588,10 +2381,36 @@ function StudyPilotWorkspace() {
         </nav>
 
         <div className="top-meta">
-          <span className="level-pill">Calibration {studentModel.calibration_score ?? 100}%</span>
-          <div className="xp-pill">XP {xp}</div>
+          <span className="streak-pill" title="Days in a row you studied">🔥 {streak}</span>
+          <div className="xp-pill" title={`${LEVEL_XP - (xp % LEVEL_XP)} XP to the next level`}>
+            <span className="xp-level">
+              Lv {Math.floor(xp / LEVEL_XP) + 1} · {LEVEL_NAMES[Math.min(LEVEL_NAMES.length - 1, Math.floor(xp / LEVEL_XP))]}
+            </span>
+            <span className="xp-track">
+              <span className="xp-fill" style={{ width: `${((xp % LEVEL_XP) / LEVEL_XP) * 100}%` }} />
+            </span>
+            <span className="xp-num">{xp} XP</span>
+          </div>
+          <button
+            type="button"
+            className="theme-toggle"
+            onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+            title="Switch light / dark mode"
+            aria-label="Switch light or dark mode"
+          >
+            {theme === 'light' ? '🌙' : '☀️'}
+          </button>
         </div>
       </header>
+
+      <div className="xp-toasts no-print" aria-live="polite">
+        {xpToasts.map((t) => (
+          <div key={t.id} className="xp-toast">
+            {t.text}
+          </div>
+        ))}
+      </div>
+
 
       {errorMsg && (
         <div className="banner-error no-print" role="alert">
@@ -1602,7 +2421,7 @@ function StudyPilotWorkspace() {
         </div>
       )}
 
-      {busy && (
+      {busy && !build.active && (
         <div className="banner-status no-print" aria-live="polite">
           <span className="spinner-dot" />
           <span>{busyLabel || 'Working…'}</span>
@@ -1610,62 +2429,31 @@ function StudyPilotWorkspace() {
       )}
 
       <main className="main-content">
-        {page === 'Home' && (
+        <KeepAlive active={page === 'Home'} render={() => (
+          <>
           <section className="home-panel">
             <div className="hero-card">
               <div className="hero-layout">
                 <div className="hero-copy">
-                  <span className="eyebrow">ANY TOPIC • RICH EXAMPLES • STEP-BY-STEP SOLUTIONS</span>
-                  <h1>What do you want to master today?</h1>
+                  <span className="eyebrow">Hi there 👋</span>
+                  <h1>What are we learning today?</h1>
                   <p>
-                    Enter any topic across science, math, computing, humanities, or exams to get
-                    concrete examples, step-by-step solution breakdowns, topic videos, and Socratic
-                    coaching.
+                    Type any topic from class, from WAEC or JAMB, or from your course outline. You’ll get
+                    plain explanations, lots of worked examples and good videos, all in one place.
                   </p>
                 </div>
 
-                <div
-                  className="alive-orb-stage"
-                  onClick={() => setOrbIdx((prev) => prev + 1)}
-                  title="Click to cycle subject symbol"
-                >
-                  <div className="orbit-track track-outer">
-                    {ORB_RING_SYMBOLS.slice(0, 8).map((sym, idx) => (
-                      <span
-                        key={`o-${sym}`}
-                        className="orbit-satellite"
-                        style={{ '--i': idx, '--total': 8 }}
-                      >
-                        {sym}
-                      </span>
-                    ))}
-                  </div>
-                  <div className="orbit-track track-inner">
-                    {ORB_RING_SYMBOLS.slice(8, 14).map((sym, idx) => (
-                      <span
-                        key={`i-${sym}`}
-                        className="orbit-satellite inner-sat"
-                        style={{ '--i': idx, '--total': 6 }}
-                      >
-                        {sym}
-                      </span>
-                    ))}
-                  </div>
-                  <div className="alive-orb">
-                    <span className="orb-symbol" key={`${orbSubject}-${activeSymbol}`}>
-                      {activeSymbol}
-                    </span>
-                    <span className="orb-caption">{orbSubject}</span>
-                  </div>
-                </div>
+                <AliveOrb />
               </div>
+
+              <ExamCountdown onOpen={() => setPage('Exam & Planner')} />
 
               <form className="search-form" onSubmit={handleFirstPageTopicSubmit}>
                 <input
                   ref={inputRef}
                   type="text"
                   className="topic-input"
-                  placeholder="Type any topic and press Enter (e.g., Binary Search Trees, Photosynthesis, Supply and Demand)..."
+                  placeholder="e.g. Quadratic equations, Photosynthesis, Concord, Supply and demand"
                   value={topicQuery}
                   onChange={(e) => {
                     const val = e.target.value
@@ -1682,16 +2470,15 @@ function StudyPilotWorkspace() {
                   onChange={(e) => setSubject(e.target.value)}
                   aria-label="Subject"
                 >
-                  <option value="General">General</option>
-                  <option value="Mathematics">Mathematics</option>
-                  <option value="Computer Science">Computer Science</option>
-                  <option value="Physics">Physics</option>
-                  <option value="Chemistry">Chemistry</option>
-                  <option value="Biology">Biology</option>
-                  <option value="Economics">Economics</option>
+                  <option value="General">Any subject (we'll figure it out)</option>
+                  {Array.from(new Set([...SUBJECT_CHOICES, subject].filter((x) => x && x !== 'General'))).map((x) => (
+                    <option key={x} value={x}>
+                      {x}
+                    </option>
+                  ))}
                 </select>
                 <button type="submit" className="primary-btn" disabled={busy}>
-                  Explore Topic
+                  Teach me
                 </button>
               </form>
 
@@ -1713,13 +2500,13 @@ function StudyPilotWorkspace() {
                   className="chip-btn"
                   onClick={() => setPage('Curriculum')}
                 >
-                  Browse All Courses (NUC / 100L–400L / JSS–SSS) →
+                  See all courses →
                 </button>
               </div>
 
               <div className="quote-strip">
                 <div>
-                  <span className="quote-label">Voices of Science & Philosophy</span>
+                  <span className="quote-label">A thought for today</span>
                   <p className="quote-copy">“{activeQuote.text}”</p>
                   <span className="quote-author">
                     — {activeQuote.author}, <em>{activeQuote.role}</em>
@@ -1730,13 +2517,13 @@ function StudyPilotWorkspace() {
                   className="secondary-btn quote-next-btn"
                   onClick={() => setQuoteIdx((prev) => prev + 1)}
                 >
-                  Next Quote
+                  Another one
                 </button>
               </div>
 
               {topicFact && (
                 <div className="topic-fact">
-                  <strong>Context & Background ({cleanTopicTitle(topicQuery || topic)}):</strong>{' '}
+                  <strong>Did you know? ({cleanTopicTitle(topicQuery || topic)}):</strong>{' '}
                   {renderInlineMarkdown(topicFact)}
                 </div>
               )}
@@ -1744,7 +2531,7 @@ function StudyPilotWorkspace() {
               {(weakSpots.length > 0 || (studentModel.misconceptions || []).length > 0) && (
                 <div className="weak-spot-strip">
                   <div>
-                    <strong>Active Misconceptions & Weak Spots:</strong>{' '}
+                    <strong>Things to fix:</strong>{' '}
                     {[
                       ...(studentModel.misconceptions || []).map((m) => `${m.topic}: ${m.tag}`),
                       ...weakSpots,
@@ -1756,14 +2543,14 @@ function StudyPilotWorkspace() {
                     onClick={() =>
                       handleSendChat(
                         null,
-                        `Help me resolve my logged misconceptions (${[
+                        `I keep getting these wrong: ${[
                           ...(studentModel.misconceptions || []).map((m) => m.tag),
                           ...weakSpots,
-                        ].join(', ')}) with concrete examples and step-by-step Socratic hints.`
+                        ].join(', ')}. Please explain them again with simple examples.`
                       )
                     }
                   >
-                    Repair Weak Spots
+                    Help me fix them
                   </button>
                 </div>
               )}
@@ -1772,16 +2559,16 @@ function StudyPilotWorkspace() {
             <div className="two-col-grid">
               <div className="surface-card notes-box">
                 <div className="card-head">
-                  <h2>Source-Grounded Study Pack (Upload Anything)</h2>
+                  <h2>Got lecture notes?</h2>
                   <p>
-                    Upload slides, PDFs, or lecture notes to extract cited topics and build a
-                    source-checked study pack.
+                    Upload your slides or PDF, or paste your notes. We’ll pull out the topics so you can study
+                    them one by one.
                   </p>
                 </div>
                 <textarea
                   className="notes-textarea"
                   rows={6}
-                  placeholder="Paste lecture notes, definitions, or problem sets here..."
+                  placeholder="Paste your notes here…"
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
                 />
@@ -1792,10 +2579,10 @@ function StudyPilotWorkspace() {
                     onClick={handleExtractTopics}
                     disabled={!notes.trim() || busy}
                   >
-                    Extract Topics
+                    Find the topics
                   </button>
                   <label className="secondary-btn upload-btn">
-                    Upload File
+                    Upload a file
                     <input type="file" hidden onChange={handleFileUpload} />
                   </label>
                 </div>
@@ -1803,12 +2590,12 @@ function StudyPilotWorkspace() {
 
               <div className="surface-card prefs-box">
                 <div className="card-head">
-                  <h2>Teacher, Pacing & Anti-Cheating Guardrails</h2>
-                  <p>Calibrate depth, explanation style, and homework defaults.</p>
+                  <h2>How you like to learn</h2>
+                  <p>Set your class level and how much detail you want.</p>
                 </div>
 
                 <div className="field-group">
-                  <label htmlFor="edu-level">Education Level</label>
+                  <label htmlFor="edu-level">Your level</label>
                   <select
                     id="edu-level"
                     value={educationLevel}
@@ -1822,47 +2609,61 @@ function StudyPilotWorkspace() {
                 </div>
 
                 <div className="field-group">
-                  <label htmlFor="detail-level">Explanation Depth</label>
+                  <label htmlFor="detail-level">How much detail</label>
                   <select
                     id="detail-level"
                     value={level}
                     onChange={(e) => setLevel(e.target.value)}
                   >
                     <option value="Very detailed, Socratic step-by-step teacher walkthrough with multiple worked examples and full solution breakdowns">
-                      Socratic step-by-step + multiple worked examples
+                      Full detail, every step shown
                     </option>
                     <option value="Foundational teacher walkthrough starting from everyday intuition and examples">
-                      Foundational intuition & examples first
+                      Start from the basics
                     </option>
                     <option value="Exam-focused step-by-step mastery with edge-case examples">
-                      Exam & edge-case mastery
+                      Exam focus, tricky questions
                     </option>
                   </select>
                 </div>
 
                 <div className="field-group">
-                  <label>Anti-Cheating Homework Default</label>
+                  <label htmlFor="lesson-length">Lesson length</label>
+                  <select
+                    id="lesson-length"
+                    value={lessonLength}
+                    onChange={(e) => setLessonLength(e.target.value)}
+                  >
+                    <option value="full">Full notes (about 15–20 pages, 6 worked examples)</option>
+                    <option value="standard">Shorter notes (about 6–8 pages, faster)</option>
+                  </select>
+                </div>
+
+                <div className="field-group">
+                  <label>Homework help</label>
                   <button
                     type="button"
                     className={homeworkMode ? 'primary-btn' : 'secondary-btn'}
                     onClick={() => setHomeworkMode((p) => !p)}
                   >
                     {homeworkMode
-                      ? 'ON: Graduated Hints First (No Answer Dumping)'
-                      : 'OFF: Full Walkthroughs Allowed'}
+                      ? 'Give me hints first, not the answer'
+                      : 'Show me the full solution'}
                   </button>
                 </div>
               </div>
             </div>
           </section>
-        )}
+          </>
+        )} />
 
-        {page === 'Curriculum' && (
+        <KeepAlive active={page === 'Curriculum'} render={() => (
+          <>
           <section className="curriculum-panel surface-card">
             <div className="panel-top">
               <div>
-                <span className="eyebrow">COMPLETE COURSE CATALOG • NUC 100L–400L • JSS • SSS</span>
-                <h2>Browse All Courses & Start Learning</h2>
+                <span className="eyebrow">Courses</span>
+                <h2>Pick a course</h2>
               </div>
               <button type="button" className="secondary-btn" onClick={() => setPage('Home')}>
                 ← Back to Home
@@ -1873,7 +2674,7 @@ function StudyPilotWorkspace() {
               <input
                 type="text"
                 className="topic-input"
-                placeholder="Filter by course code or topic (e.g., CSC 201, MTH 205, Calculus, JSS)..."
+                placeholder="Search by course code or topic, e.g. MTH 101, CSC 201, Calculus"
                 value={curriculumSearch}
                 onChange={(e) => setCurriculumSearch(e.target.value)}
               />
@@ -1885,7 +2686,7 @@ function StudyPilotWorkspace() {
                   setCurriculumTrack('All')
                 }}
               >
-                Reset Filter
+                Clear
               </button>
             </div>
 
@@ -1924,15 +2725,18 @@ function StudyPilotWorkspace() {
                     }}
                     disabled={busy}
                   >
-                    Teach This Course
+                    Start this course
                   </button>
                 </div>
               ))}
             </div>
           </section>
-        )}
+          </>
+        )} />
 
-        {page === 'Explore' && (
+        <KeepAlive active={page === 'Explore'} render={() => (
+          <>
+          <TutorActions.Provider value={tutorActions}>
           <section className="explore-panel surface-card printable-lesson">
             <div className="explore-header no-print">
               <button type="button" className="secondary-btn" onClick={() => setPage('Home')}>
@@ -1940,7 +2744,7 @@ function StudyPilotWorkspace() {
               </button>
               <div className="explore-title-group">
                 <span className="eyebrow">
-                  {subject} • MASTERY {masteryScore}% ({masteryUnlocked ? 'GATE PASSED ✓' : 'TARGET 75%'})
+                  {subject} · your score {masteryScore}%{masteryUnlocked ? ' ✓' : ' (aim for 75%)'}
                 </span>
                 <h2>{currentTopicTitle}</h2>
               </div>
@@ -1964,7 +2768,10 @@ function StudyPilotWorkspace() {
                 <button
                   type="button"
                   className="secondary-btn"
-                  onClick={() => setFlashcardsOpen((prev) => !prev)}
+                  onClick={() => {
+                    setFlashcardsOpen((prev) => !prev)
+                    setExploreTab('practice')
+                  }}
                   disabled={!currentLessonText}
                 >
                   {flashcardsOpen ? 'Hide Cards' : 'Flashcards'}
@@ -1975,10 +2782,33 @@ function StudyPilotWorkspace() {
                   onClick={handleDownloadPdf}
                   disabled={!currentLessonText}
                 >
-                  Download PDF
+                  Save as PDF
                 </button>
+                <select
+                  className="lang-select"
+                  value=""
+                  disabled={!currentLessonText || busy}
+                  aria-label="Explain this topic in another language"
+                  onChange={(e) => {
+                    const lang = e.target.value
+                    if (!lang) return
+                    handleSendChat(
+                      null,
+                      `Explain ${currentTopicTitle} to me in ${lang}, in simple everyday words, with one small worked example. ` +
+                        `Keep maths symbols and technical terms in English where needed, but explain them in ${lang}. ` +
+                        'End with one short question to check that I understood.'
+                    )
+                  }}
+                >
+                  <option value="">Explain in…</option>
+                  <option value="Nigerian Pidgin English">Pidgin</option>
+                  <option value="Yoruba">Yorùbá</option>
+                  <option value="Hausa">Hausa</option>
+                  <option value="Igbo">Igbo</option>
+                  <option value="very simple English, as if I were 12 years old">Very simple English</option>
+                </select>
                 <button type="button" className="primary-btn" onClick={() => setPage('Tutor')}>
-                  Ask Teacher
+                  Ask the tutor
                 </button>
               </div>
             </div>
@@ -1986,22 +2816,83 @@ function StudyPilotWorkspace() {
             <div className="print-header">
               <h1>{currentTopicTitle}</h1>
               <p>
-                StudyPilot AI Lesson Sheet • {subject} ({educationLevel})
+                StudyPilot lesson notes • {subject} ({educationLevel})
               </p>
             </div>
 
             {topicFact && (
               <div className="topic-fact no-print" style={{ marginBottom: '16px' }}>
-                <strong>Context & Background ({currentTopicTitle}):</strong>{' '}
+                <strong>Did you know? ({currentTopicTitle}):</strong>{' '}
                 {renderInlineMarkdown(topicFact)}
+              </div>
+            )}
+
+            {build.active && launchOpen && (
+              <LessonLaunchModal
+                build={build}
+                topic={currentTopicTitle}
+                quote={SCHOLAR_QUOTES[launchQuoteIdx % SCHOLAR_QUOTES.length]}
+                onStart={() => setLaunchOpen(false)}
+                onClose={() => setLaunchOpen(false)}
+              />
+            )}
+
+            {build.active && !launchOpen && build.stage !== 'done' && (
+              <button type="button" className="build-mini no-print" onClick={() => setLaunchOpen(true)}>
+                <span className="typing-dots" aria-hidden="true">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+                Writing {build.sectionLabel || 'your lesson'} ({Math.min(build.step, build.total)}/{build.total || '…'}) —
+                show progress
+              </button>
+            )}
+
+            {build.cached && build.stage === 'done' && (
+              <div className="library-strip no-print">
+                This lesson was already in our library, so it opened straight away.
+                <button
+                  type="button"
+                  className="banner-action"
+                  disabled={busy}
+                  onClick={() => startTopicDirect(currentTopicTitle, subject, 'Explore', '', { force: true })}
+                >
+                  Write a new version
+                </button>
               </div>
             )}
 
             {currentLessonText ? (
               <>
+                <div className="explore-tabs no-print" role="tablist">
+                  {[
+                    ['lesson', '📖 Lesson'],
+                    ['games', '🎮 Games'],
+                    ['lab', labSim ? '🧪 Simulation lab' : '🧪 Visual lab'],
+                    ['media', `🎥 Videos & sources${activeVideos.length + activeSources.length ? ` (${activeVideos.length + activeSources.length})` : ''}`],
+                    ['practice', '✍️ Practice & check'],
+                  ].map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      role="tab"
+                      aria-selected={exploreTab === id}
+                      className={`explore-tab ${exploreTab === id ? 'active' : ''}`}
+                      onClick={() => setExploreTab(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {exploreTab === 'lesson' && (
+                  <div className="reader-layout">
+                    <LessonToc content={currentLessonText} building={build.active && build.stage !== 'done'} />
+                    <div className="reader-main">
                 {cramMode ? (
                   <div className="example-card">
-                    <span className="eyebrow">5-MINUTE EXAM CRAM SUMMARY</span>
+                    <span className="eyebrow">Last-minute revision</span>
                     <h4>Key Rules, Examples & Traps for {currentTopicTitle}</h4>
                     <div className="steps-stack">
                       {cramPoints.map((ex, idx) => (
@@ -2016,13 +2907,62 @@ function StudyPilotWorkspace() {
                     </div>
                   </div>
                 ) : (
-                  <LessonMarkdown content={currentLessonText} />
+                  <>
+                    <LessonMarkdown content={currentLessonText} />
+                    {build.active && build.stage !== 'done' && (
+                      <div className="writing-indicator no-print">
+                        <span className="typing-dots">
+                          <i />
+                          <i />
+                          <i />
+                        </span>
+                        Writing {build.sectionLabel || 'the next section'}…
+                      </div>
+                    )}
+                  </>
                 )}
 
+                    </div>
+                  </div>
+                )}
+
+                {exploreTab === 'games' && (
+                  <div className="worked-examples-box no-print">
+                    <GameHub
+                      topic={currentTopicTitle}
+                      subject={subject}
+                      educationLevel={educationLevel}
+                      apiPost={(path, body) => request(path, json(body), sid)}
+                      onXp={addXp}
+                    />
+                  </div>
+                )}
+
+                {exploreTab === 'lab' &&
+                  (labSim ? (
+                    <div className="worked-examples-box no-print">
+                      <div className="sim-head">
+                        <span className="eyebrow">Try it yourself</span>
+                        <h3>{labSim.title}</h3>
+                      </div>
+                      <labSim.Component />
+                    </div>
+                  ) : (
+                <div className="worked-examples-box no-print">
+                  <TopicVisualExplorer
+                    topicName={currentTopicTitle}
+                    subjectName={subject}
+                    onAskAboutStage={(prompt) => handleSendChat(null, prompt)}
+                  />
+                </div>
+                  ))}
+
+                {exploreTab === 'media' && (
+                  <>
                 <div className="worked-examples-box no-print">
                   <div className="worked-head">
                     <div>
-                      <span className="eyebrow">TOPIC VIDEO LESSONS • WATCH & LEARN</span>
+                      <span className="eyebrow">Videos worth watching</span>
                       <h3>Videos on {currentTopicTitle}</h3>
                     </div>
                   </div>
@@ -2039,33 +2979,7 @@ function StudyPilotWorkspace() {
                               Video Lesson • {vid.channel || vid.channel_name || 'YouTube'}
                             </span>
                             <h3>{vid.title || `${currentTopicTitle} Walkthrough`}</h3>
-                            {embedId && (
-                              <div
-                                style={{
-                                  position: 'relative',
-                                  paddingBottom: '56.25%',
-                                  height: 0,
-                                  overflow: 'hidden',
-                                  borderRadius: '10px',
-                                  marginBottom: '8px',
-                                }}
-                              >
-                                <iframe
-                                  src={`https://www.youtube.com/embed/${embedId}`}
-                                  title={vid.title || currentTopicTitle}
-                                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                                  allowFullScreen
-                                  style={{
-                                    position: 'absolute',
-                                    top: 0,
-                                    left: 0,
-                                    width: '100%',
-                                    height: '100%',
-                                    border: 0,
-                                  }}
-                                />
-                              </div>
-                            )}
+                            {embedId && <LiteYouTube id={embedId} title={vid.title || currentTopicTitle} />}
                             <p>
                               {vid.description ||
                                 `Visual step-by-step video explanation for ${currentTopicTitle}.`}
@@ -2078,7 +2992,7 @@ function StudyPilotWorkspace() {
                                 className="chip-btn"
                                 style={{ alignSelf: 'flex-start', textDecoration: 'none' }}
                               >
-                                Open on YouTube ↗
+                                Watch on YouTube ↗
                               </a>
                             )}
                           </div>
@@ -2087,16 +3001,52 @@ function StudyPilotWorkspace() {
                     </div>
                   ) : (
                     <p className="muted-copy">
-                      No video results were returned for this search yet. Try clicking "Ask Teacher" to
+                      No video results were returned for this search yet. Try clicking "Ask the tutor" to
                       walk through examples step by step.
                     </p>
                   )}
                 </div>
 
-                <div className="worked-examples-box">
+                {activeSources.length > 0 && (
+                  <div className="worked-examples-box no-print">
+                    <div className="worked-head">
+                      <div>
+                        <span className="eyebrow">Where this lesson came from</span>
+                        <h3>Reference Pages for {currentTopicTitle}</h3>
+                      </div>
+                    </div>
+
+                    <div className="topic-cards">
+                      {activeSources.map((src, idx) => (
+                        <a
+                          key={`src-${idx}`}
+                          href={src.url || src.link}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="topic-card"
+                          style={{ textDecoration: 'none', color: 'inherit' }}
+                        >
+                          <span className="card-index">{src.source || 'Web Source'}</span>
+                          <h3>{src.title || currentTopicTitle}</h3>
+                          <p>{src.snippet || src.summary || 'Read the full page.'}</p>
+                          <span className="chip-btn" style={{ alignSelf: 'flex-start' }}>
+                            Open ↗
+                          </span>
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                  </>
+                )}
+
+                {exploreTab === 'practice' && (
+                  <>
+                {packFor?.workedExamples?.length ? (
+                <div className="worked-examples-box no-print">
                   <div className="worked-head">
                     <div>
-                      <span className="eyebrow">STEP-BY-STEP TEACHER WALKTHROUGH</span>
+                      <span className="eyebrow">Step by step</span>
                       <h3>Guided Worked Examples ({workedExamples.length} Examples)</h3>
                     </div>
                     <button
@@ -2108,7 +3058,7 @@ function StudyPilotWorkspace() {
                         setRevealedSteps(nextMode ? 1 : 99)
                       }}
                     >
-                      {teacherPaceMode ? 'Show All Steps' : 'Teacher Pacing (1 Step at a Time)'}
+                      {teacherPaceMode ? 'Show All Steps' : 'One step at a time'}
                     </button>
                   </div>
 
@@ -2142,7 +3092,7 @@ function StudyPilotWorkspace() {
                             onClick={() =>
                               handleSendChat(
                                 null,
-                                `Break down Step ${sIdx + 1} of "${selectedExample.title}" in more detail with a concrete example and ask me a Socratic question to check my understanding.`
+                                `Break down Step ${sIdx + 1} of "${selectedExample.title}" again, slower, with a simple example.`
                               )
                             }
                           >
@@ -2162,23 +3112,25 @@ function StudyPilotWorkspace() {
                       </button>
                     ) : (
                       <div className="takeaway-box">
-                        <strong>Final Takeaway:</strong> {renderInlineMarkdown(selectedExample.takeaway)}
+                        <strong>What to remember:</strong> {renderInlineMarkdown(selectedExample.takeaway)}
                       </div>
                     )}
                   </div>
                 </div>
+                ) : (
+                  <div className="worked-examples-box no-print">
+                    <p className="muted-copy">
+                      {packStatus === 'loading'
+                        ? 'Getting the worked examples ready…'
+                        : 'We couldn’t load extra examples just now. The lesson above already has worked examples, or use "Ask the tutor" for more.'}
+                    </p>
+                  </div>
+                )}
 
-                <div className="worked-examples-box no-print">
-                  <TopicVisualExplorer
-                    topicName={currentTopicTitle}
-                    subjectName={subject}
-                    onAskAboutStage={(prompt) => handleSendChat(null, prompt)}
-                  />
-                </div>
 
                 <div className="worked-examples-box no-print">
                   <div className="example-card">
-                    <span className="eyebrow">DIAGNOSTIC CHECK</span>
+                    <span className="eyebrow">Quick check</span>
                     {!diagComplete ? (
                       <>
                         <h4>
@@ -2218,7 +3170,7 @@ function StudyPilotWorkspace() {
                       </>
                     ) : (
                       <div className="takeaway-box">
-                        <strong>Diagnostic Complete:</strong> {diagScore} / {blueprintPack.diagnostic.length}{' '}
+                        <strong>Done:</strong> {diagScore} / {blueprintPack.diagnostic.length}{' '}
                         baseline checks passed.
                       </div>
                     )}
@@ -2227,14 +3179,14 @@ function StudyPilotWorkspace() {
 
                 <div className="worked-examples-box no-print">
                   <div className="example-card">
-                    <span className="eyebrow">THREE EXPLANATION LENSES</span>
+                    <span className="eyebrow">Explain it three ways</span>
                     <div className="worked-head">
                       <h4>Switch Explanation Lens for {currentTopicTitle}</h4>
                       <div className="example-tabs">
                         {[
                           { id: 'analogy', label: 'Everyday Analogy' },
                           { id: 'formal', label: 'Formal Definition' },
-                          { id: 'worked_example', label: 'Step-by-Step Example' },
+                          { id: 'worked_example', label: 'Worked example' },
                         ].map((m) => (
                           <button
                             key={m.id}
@@ -2255,7 +3207,7 @@ function StudyPilotWorkspace() {
                   <div className="worked-examples-box no-print">
                     <div className="example-card">
                       <span className="eyebrow">
-                        ACTIVE RECALL FLASHCARD ({(cardIdx % flashcards.length) + 1} / {flashcards.length})
+                        Flashcard ({(cardIdx % flashcards.length) + 1} / {flashcards.length})
                       </span>
                       <h4>
                         {renderInlineMarkdown(cardFlipped ? currentCard.back : currentCard.front)}
@@ -2287,7 +3239,7 @@ function StudyPilotWorkspace() {
 
                 <div className="worked-examples-box no-print">
                   <div className="example-card">
-                    <span className="eyebrow">PRACTICE & CONFIDENCE CHECK</span>
+                    <span className="eyebrow">Practice</span>
                     <h4>{renderInlineMarkdown(practiceItem.q)}</h4>
 
                     <div className="sandbox-controls">
@@ -2322,7 +3274,7 @@ function StudyPilotWorkspace() {
                         disabled={practiceChoice === null}
                         onClick={handleCheckPracticeWithConfidence}
                       >
-                        Check Answer
+                        Check my answer
                       </button>
                       <button
                         type="button"
@@ -2331,9 +3283,9 @@ function StudyPilotWorkspace() {
                         disabled={hintLevel >= 4}
                       >
                         {hintLevel === 0
-                          ? 'Need a Hint? (Stage 1)'
+                          ? 'Give me a hint'
                           : hintLevel < 4
-                          ? `Next Hint (${hintLevel}/4)`
+                          ? `Another hint (${hintLevel}/4)`
                           : 'All Hints Shown'}
                       </button>
                     </div>
@@ -2357,19 +3309,19 @@ function StudyPilotWorkspace() {
 
                 <div className="worked-examples-box no-print">
                   <div className="example-card">
-                    <span className="eyebrow">TEACH-BACK MODE</span>
+                    <span className="eyebrow">Teach it back</span>
                     <h4>Teach {currentTopicTitle} back in your own words</h4>
                     <form onSubmit={handleSubmitTeachBack}>
                       <textarea
                         className="notes-textarea"
                         rows={3}
-                        placeholder={`Explain how ${currentTopicTitle} works, give a concrete example, and note one edge case...`}
+                        placeholder={`Explain ${currentTopicTitle} in your own words, like you’re teaching a friend…`}
                         value={teachBackInput}
                         onChange={(e) => setTeachBackInput(e.target.value)}
                       />
                       <div className="notes-actions">
                         <button type="submit" className="primary-btn" disabled={!teachBackInput.trim() || busy}>
-                          Grade My Teach-Back
+                          How did I do?
                         </button>
                       </div>
                     </form>
@@ -2389,10 +3341,10 @@ function StudyPilotWorkspace() {
 
                 <div className="worked-examples-box no-print">
                   <div className="example-card">
-                    <span className="eyebrow">TRANSFER CHALLENGE</span>
+                    <span className="eyebrow">Try a new situation</span>
                     <h4>{renderInlineMarkdown(blueprintPack.transferQuestion.prompt)}</h4>
                     <div className="sandbox-controls">
-                      <label>Transfer Confidence (1–5): <strong>{transferConfidence}/5</strong></label>
+                      <label>How sure are you? (1–5): <strong>{transferConfidence}/5</strong></label>
                       <input
                         type="range"
                         min="1"
@@ -2426,13 +3378,13 @@ function StudyPilotWorkspace() {
                         onClick={() =>
                           handleSendChat(
                             null,
-                            `Give me another concrete example on ${currentTopicTitle} and break down the solution step by step, ending with a Socratic question.`
+                            `Give me another example on ${currentTopicTitle} and solve it step by step.`
                           )
                         }
                       >
                         {masteryUnlocked
-                          ? 'Mastery Gate Passed (≥75%) → Next Socratic Challenge'
-                          : `Locked: Reach 75% Mastery to Advance (Current: ${masteryScore}%)`}
+                          ? 'You’re ready for the next challenge →'
+                          : `Get to 75% to unlock the next challenge (you’re on ${masteryScore}%)`}
                       </button>
                     </div>
                   </div>
@@ -2441,7 +3393,7 @@ function StudyPilotWorkspace() {
                 {checkPromptOpen && (
                   <div className="worked-examples-box no-print">
                     <div className="example-card">
-                      <span className="eyebrow">TEACHER CHECK-IN</span>
+                      <span className="eyebrow">Check-in</span>
                       <h4>How is {currentTopicTitle} feeling so far?</h4>
                       <div className="lesson-toolbar-actions">
                         <button
@@ -2450,11 +3402,11 @@ function StudyPilotWorkspace() {
                           onClick={() =>
                             handleSendChat(
                               null,
-                              `Ask me ONE Socratic question on ${currentTopicTitle} before walking through a new example step by step.`
+                              `Ask me one question on ${currentTopicTitle} to test me, then show me a new example.`
                             )
                           }
                         >
-                          Ask Me a Socratic Question First
+                          Ask me a question first
                         </button>
                         <button
                           type="button"
@@ -2504,7 +3456,7 @@ function StudyPilotWorkspace() {
                                     className="step-text"
                                     style={{ color: isRight ? '#8ce9cf' : '#ffb3be' }}
                                   >
-                                    {isRight ? 'Nice work! ' : 'Step-by-step check: '}
+                                    {isRight ? 'Nice work! ' : 'Step check: '}
                                     {renderInlineMarkdown(item.explain)}
                                   </div>
                                 )}
@@ -2520,243 +3472,76 @@ function StudyPilotWorkspace() {
                   </div>
                 )}
 
-                {activeSources.length > 0 && (
-                  <div className="worked-examples-box no-print">
-                    <div className="worked-head">
-                      <div>
-                        <span className="eyebrow">WEB SOURCES</span>
-                        <h3>Reference Pages for {currentTopicTitle}</h3>
-                      </div>
-                    </div>
-
-                    <div className="topic-cards">
-                      {activeSources.map((src, idx) => (
-                        <a
-                          key={`src-${idx}`}
-                          href={src.url || src.link}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="topic-card"
-                          style={{ textDecoration: 'none', color: 'inherit' }}
-                        >
-                          <span className="card-index">{src.source || 'Web Source'}</span>
-                          <h3>{src.title || currentTopicTitle}</h3>
-                          <p>{src.snippet || src.summary || 'Open full reference material in a new tab.'}</p>
-                          <span className="chip-btn" style={{ alignSelf: 'flex-start' }}>
-                            Read Page ↗
-                          </span>
-                        </a>
-                      ))}
-                    </div>
-                  </div>
+                  </>
                 )}
               </>
-            ) : (
+            ) : build.active ? null : (
               <div className="empty-state">
-                <p>No lesson loaded yet. Search a topic on Home or pick a course in Curriculum.</p>
+                <p>No lesson open yet. Type a topic on Home, or pick a course.</p>
               </div>
             )}
           </section>
-        )}
+          </TutorActions.Provider>
+          </>
+        )} />
 
-        {page === 'Concept Map' && (
-          <section className="surface-card">
-            <div className="panel-top">
-              <div>
-                <span className="eyebrow">KNOWLEDGE GRAPH • PREREQUISITES & MASTERY</span>
-                <h2>Visual Concept Map</h2>
-              </div>
-              <button type="button" className="secondary-btn" onClick={() => setPage('Explore')}>
-                ← Back to Lesson
-              </button>
-            </div>
-            <div className="topic-cards">
-              {CONCEPT_MAP_NODES.map((node, idx) => {
-                const match = (studentModel.progress || []).find((p) =>
-                  String(p.topic || '').toLowerCase().includes(node.topicKey.toLowerCase())
-                )
-                const score = Math.round(Number(match?.score ?? 0))
-                const borderColor = score >= 75 ? '#18c79c' : score > 0 ? '#ffd166' : '#ff6b81'
-                return (
-                  <div key={node.id} className="topic-card" style={{ borderColor }}>
-                    <span className="card-index">
-                      Node 0{idx + 1} • Prerequisite: {node.prereq}
-                    </span>
-                    <h3>{node.title}</h3>
-                    <p>
-                      Mastery: <strong>{score}%</strong> (
-                      {score >= 75 ? 'Mastered ✓' : score > 0 ? 'In Progress' : 'Foundation Needed'})
-                    </p>
-                    <button
-                      type="button"
-                      className="primary-btn"
-                      onClick={() => startTopicDirect(node.topicKey, subject, 'Explore')}
-                    >
-                      Study / Repair Node
-                    </button>
-                  </div>
-                )
-              })}
-            </div>
-          </section>
-        )}
+        <KeepAlive active={page === 'Concept Map'} render={() => (
+          <>
+          <ConceptMapView
+            apiPost={apiPost}
+            topic={topic || exploreResult?.topic || ''}
+            subject={subject}
+            educationLevel={educationLevel}
+            progress={studentModel.progress || progress}
+            onStartLesson={openLesson}
+          />
+          </>
+        )} />
 
-        {page === 'Exam & Planner' && (
-          <section className="surface-card">
-            <div className="panel-top">
-              <div>
-                <span className="eyebrow">ADAPTIVE STUDY PLANNER & EXAM MODE</span>
-                <h2>Exam Readiness Studio</h2>
-              </div>
-              <button type="button" className="secondary-btn" onClick={() => setPage('Home')}>
-                ← Back to Home
-              </button>
-            </div>
+        <KeepAlive active={page === 'Exam & Planner'} render={() => (
+          <>
+          <ExamStudio
+            apiPost={apiPost}
+            subject={subject}
+            educationLevel={educationLevel}
+            defaultTopics={myTopics}
+            weakTopics={myWeakTopics}
+            renderText={renderInlineMarkdown}
+            renderMarkdown={renderLessonMarkdown}
+            onXp={addXp}
+            onStartLesson={openLesson}
+          />
+          </>
+        )} />
 
-            <div className="two-col-grid">
-              <div className="example-card">
-                <span className="eyebrow">ADAPTIVE STUDY PLANNER</span>
-                <h4>Schedule Backwards From Your Exam Date</h4>
-                <div className="field-group">
-                  <label>Target Exam Date</label>
-                  <input type="date" value={examDate} onChange={(e) => setExamDate(e.target.value)} />
-                </div>
-                <div className="field-group">
-                  <label>Daily Study Budget: {dailyMinutes} mins/day</label>
-                  <input
-                    type="range"
-                    min="20"
-                    max="180"
-                    step="15"
-                    value={dailyMinutes}
-                    onChange={(e) => setDailyMinutes(Number(e.target.value))}
-                  />
-                </div>
-                <div className="takeaway-box">
-                  <strong>Adaptive Priority Plan:</strong> Dedicate 60% of your {dailyMinutes}{' '}
-                  mins/day before <strong>{examDate}</strong> to{' '}
-                  {(studentModel.misconceptions || []).length > 0
-                    ? `resolving active misconceptions (${studentModel.misconceptions
-                        .map((m) => m.tag)
-                        .join(', ')})`
-                    : 'worked examples, step-by-step practice, and spaced recall reviews'}
-                  .
-                </div>
-              </div>
+        <KeepAlive active={page === 'Topics'} render={() => (
+          <>
+          <MyNotesView
+            apiPost={apiPost}
+            notes={notes}
+            setNotes={setNotes}
+            uploadedFilename={uploadedFilename}
+            topicsList={topicsList}
+            onUpload={handleFileUpload}
+            onExtractTopics={handleExtractTopics}
+            subject={subject}
+            educationLevel={educationLevel}
+            onStartLesson={openLesson}
+            renderText={renderInlineMarkdown}
+            renderMarkdown={renderLessonMarkdown}
+            onXp={addXp}
+            busy={busy}
+          />
+          </>
+        )} />
 
-              <div className="example-card">
-                <span className="eyebrow">TIMED EXAM SIMULATION & ERROR REVIEW</span>
-                <h4>Practice Self-Check</h4>
-                {!examModeActive ? (
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    onClick={() => {
-                      setExamModeActive(true)
-                      setExamSubmitted(false)
-                      setExamAnswers({})
-                    }}
-                  >
-                    Start Exam Simulation
-                  </button>
-                ) : (
-                  <div className="steps-stack">
-                    {[
-                      {
-                        q: 'Q1: When tackling an unfamiliar exam problem, what helps prevent mistakes most?',
-                        opts: [
-                          'Identify given conditions, core rules, and edge cases before solving step by step',
-                          'Pick the first familiar term without checking conditions',
-                        ],
-                        correct: 0,
-                        tag: 'Condition & assumption check',
-                      },
-                      {
-                        q: 'Q2: After breaking down a solution step by step, what is the best verification habit?',
-                        opts: [
-                          'Check each step and final answer against definitions and constraints',
-                          'Skip checking once a final statement is written',
-                        ],
-                        correct: 0,
-                        tag: 'Post-step verification',
-                      },
-                    ].map((eq, idx) => (
-                      <div key={idx} className="step-row" style={{ flexDirection: 'column' }}>
-                        <div>{renderInlineMarkdown(eq.q)}</div>
-                        <div className="lesson-toolbar-actions">
-                          {eq.opts.map((o, oIdx) => (
-                            <button
-                              key={oIdx}
-                              type="button"
-                              className={examAnswers[idx] === oIdx ? 'ex-tab active' : 'ex-tab'}
-                              onClick={() => setExamAnswers((p) => ({ ...p, [idx]: oIdx }))}
-                            >
-                              {renderInlineMarkdown(o)}
-                            </button>
-                          ))}
-                        </div>
-                        {examSubmitted && examAnswers[idx] !== eq.correct && (
-                          <div style={{ color: '#ffb3be' }}>Error Review Tag: {eq.tag}</div>
-                        )}
-                      </div>
-                    ))}
-                    <button
-                      type="button"
-                      className="primary-btn"
-                      onClick={() => setExamSubmitted(true)}
-                    >
-                      Submit Exam & Diagnose Errors
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-          </section>
-        )}
-
-        {page === 'Topics' && (
-          <section className="topics-panel surface-card">
-            <div className="panel-top">
-              <div>
-                <span className="eyebrow">
-                  SOURCE-GROUNDED TOPICS {uploadedFilename ? `• CITED FROM ${uploadedFilename}` : ''}
-                </span>
-                <h2>Extracted Topics</h2>
-              </div>
-              <button type="button" className="secondary-btn" onClick={() => setPage('Home')}>
-                ← Back
-              </button>
-            </div>
-            {topicsList.length === 0 ? (
-              <p className="muted-copy">No topics extracted yet. Paste notes or upload a file on Home.</p>
-            ) : (
-              <div className="topic-cards">
-                {topicsList.map((item, idx) => (
-                  <div key={idx} className="topic-card">
-                    <span className="card-index">0{idx + 1}</span>
-                    <h3>{item.title}</h3>
-                    <p>{item.description}</p>
-                    <button
-                      type="button"
-                      className="primary-btn"
-                      onClick={() => startTopicDirect(item.title, subject, 'Explore')}
-                      disabled={busy}
-                    >
-                      Learn Topic
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        )}
-
-        {page === 'Tutor' && (
+        <KeepAlive active={page === 'Tutor'} render={() => (
+          <>
           <section className="tutor-panel surface-card">
             <div className="panel-top">
               <div>
                 <span className="eyebrow">
-                  SOCRATIC TEACHER CHAT • {homeworkMode ? 'ANTI-CHEATING HINTS ON' : 'OPEN MODE'}
+                  Tutor · {homeworkMode ? 'hints first' : 'full answers'}
                 </span>
                 <h2>{topic || subject}</h2>
               </div>
@@ -2767,15 +3552,15 @@ function StudyPilotWorkspace() {
                   onClick={() =>
                     handleSendChat(
                       null,
-                      'Give me a DIFFERENT concrete example on this topic and break down the solution step by step, explaining why each step works and ending with ONE Socratic check-in question.'
+                      'Give me a different example on this topic and solve it step by step.'
                     )
                   }
                   disabled={busy}
                 >
-                  Different Example
+                  Another example
                 </button>
                 <button type="button" className="secondary-btn" onClick={() => setPage('Explore')}>
-                  View Lesson
+                  Back to the lesson
                 </button>
               </div>
             </div>
@@ -2784,15 +3569,15 @@ function StudyPilotWorkspace() {
               {chat.length === 0 ? (
                 <div className="empty-state">
                   <p>
-                    I'm right here to give concrete examples, break down solutions step by step,
-                    and guide you with Socratic questions. Ask a question or ask for another example.
+                    Ask me anything about this topic. If you're stuck on a step, tell me which one and I'll go
+                    through it slowly. You can also paste a question from your past paper.
                   </p>
                 </div>
               ) : (
                 chat.map((m, i) => (
                   <div key={i} className={`chat-msg ${m.role}`}>
                     <div className="msg-role">
-                      {m.role === 'user' ? 'You' : 'StudyPilot Socratic Teacher'}
+                      {m.role === 'user' ? 'You' : 'Your tutor'}
                     </div>
                     <LessonMarkdown content={m.content} />
                   </div>
@@ -2804,7 +3589,7 @@ function StudyPilotWorkspace() {
               <input
                 type="text"
                 className="chat-input"
-                placeholder="Ask for an example, break down a step, or share your thinking..."
+                placeholder="Ask anything. Stuck on a step? Tell me where."
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
                 onKeyDown={(e) => {
@@ -2819,108 +3604,31 @@ function StudyPilotWorkspace() {
               </button>
             </form>
           </section>
-        )}
+          </>
+        )} />
 
-        {page === 'Progress' && (
-          <section className="progress-panel surface-card">
-            <div className="panel-top">
-              <div>
-                <span className="eyebrow">PERSISTENT STUDENT MODEL • SPACED REPETITION • PRIVACY</span>
-                <h2>Mastery & Calibration Dashboard</h2>
-              </div>
-              <div className="lesson-toolbar-actions">
-                <span className="xp-pill">Total XP: {xp}</span>
-                <button type="button" className="secondary-btn" onClick={handleResetPrivacyData}>
-                  Delete My Student Data
-                </button>
-              </div>
-            </div>
-
-            <div className="two-col-grid" style={{ marginBottom: '16px' }}>
-              <div className="example-card">
-                <span className="eyebrow">CONFIDENCE CALIBRATION</span>
-                <h4>Calibration Accuracy: {studentModel.calibration_score ?? 100}%</h4>
-                <p>
-                  Overconfident Blind Spots (Confidence ≥ 4 but Wrong):{' '}
-                  <strong>{studentModel.overconfident_misses ?? 0}</strong>
-                </p>
-              </div>
-              <div className="example-card">
-                <span className="eyebrow">ACTIVE MISCONCEPTION LOG</span>
-                {(studentModel.misconceptions || []).length === 0 ? (
-                  <p>No unresolved misconceptions logged yet.</p>
-                ) : (
-                  studentModel.misconceptions.map((m) => (
-                    <div
-                      key={m.id}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        marginBottom: '6px',
-                      }}
-                    >
-                      <span>
-                        <strong>{m.topic}:</strong> {m.tag}
-                      </span>
-                      <button
-                        type="button"
-                        className="secondary-btn"
-                        style={{ height: '28px', padding: '0 8px', fontSize: '11px' }}
-                        onClick={async () => {
-                          const res = await request(
-                            `/api/resolve-misconception/${encodeURIComponent(sid)}/${m.id}`,
-                            { method: 'POST' },
-                            sid
-                          ).catch(() => null)
-                          if (res?.student_model) setStudentModel(res.student_model)
-                        }}
-                      >
-                        Mark Resolved ✓
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-
-            {progress.length === 0 ? (
-              <p className="muted-copy">No recorded topic sessions yet. Start a topic to track progress.</p>
-            ) : (
-              <ul className="progress-list">
-                {progress.map((row, idx) => (
-                  <li key={idx} className="progress-item">
-                    <div>
-                      <span className="progress-topic">{row.topic}</span>
-                      <div style={{ fontSize: '12px', opacity: 0.85 }}>
-                        Mastery: {Math.round(Number(row.score ?? 20))}% • Hints Used:{' '}
-                        {row.hint_count ?? 0} • Preferred Style:{' '}
-                        {row.preferred_style || 'worked_example'}
-                      </div>
-                    </div>
-                    <div className="lesson-toolbar-actions">
-                      <button
-                        type="button"
-                        className="secondary-btn"
-                        onClick={async () => {
-                          const res = await request(
-                            '/api/revisions/review',
-                            json({ student_id: sid, topic: row.topic, score: 5 }),
-                            sid
-                          ).catch(() => null)
-                          if (res?.student_model) setStudentModel(res.student_model)
-                        }}
-                      >
-                        SM-2 Review Passed ✓
-                      </button>
-                      <span className="progress-status">{row.status}</span>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-        )}
+        <KeepAlive active={page === 'Progress'} render={() => (
+          <>
+          <ProgressDashboard
+            apiPost={apiPost}
+            sid={sid}
+            studentModel={studentModel}
+            setStudentModel={setStudentModel}
+            progress={studentModel.progress?.length ? studentModel.progress : progress}
+            xp={xp}
+            streak={streak}
+            levelName={`${Math.floor(xp / LEVEL_XP) + 1} · ${LEVEL_NAMES[Math.min(LEVEL_NAMES.length - 1, Math.floor(xp / LEVEL_XP))]}`}
+            onStartLesson={openLesson}
+            renderText={renderInlineMarkdown}
+            onXp={addXp}
+            onResolve={async (id) => {
+              const res = await request(`/api/resolve-misconception/${encodeURIComponent(sid)}/${id}`, { method: 'POST' }, sid).catch(() => null)
+              if (res?.student_model) setStudentModel(res.student_model)
+            }}
+            onDeleteData={handleResetPrivacyData}
+          />
+          </>
+        )} />
       </main>
     </div>
   )
@@ -2933,7 +3641,9 @@ export default function App() {
       key={resetKey}
       onReset={() => setResetKey((k) => k + 1)}
     >
-      <StudyPilotWorkspace />
+      <TrialGate apiBase={API_BASE} studentId={getOrCreateStudentId()}>
+        <StudyPilotWorkspace />
+      </TrialGate>
     </AppErrorBoundary>
   )
 }

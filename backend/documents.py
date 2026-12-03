@@ -15,7 +15,8 @@ def extract_text(filename: str, data: bytes) -> str:
     ext = Path(filename).suffix.lower()
     stream = BytesIO(data)
     if ext == ".pdf":
-        return "\n".join(page.extract_text() or "" for page in PdfReader(stream).pages)
+        # Page markers let "My Notes" answers cite "(Page 3)".
+        return "\n".join(f"[Page {i}]\n{page.extract_text() or ''}" for i, page in enumerate(PdfReader(stream).pages, 1))
     if ext == ".docx":
         doc = Document(stream)
         return "\n".join(p.text for p in doc.paragraphs) + "\n" + "\n".join(
@@ -26,10 +27,8 @@ def extract_text(filename: str, data: bytes) -> str:
     if ext == ".pptx":
         prs = Presentation(stream)
         return "\n".join(
-            shape.text
-            for slide in prs.slides
-            for shape in slide.shapes
-            if hasattr(shape, "text_frame")
+            f"[Slide {i}]\n" + "\n".join(shape.text for shape in slide.shapes if hasattr(shape, "text_frame"))
+            for i, slide in enumerate(prs.slides, 1)
         )
     if ext == ".xlsx":
         wb = load_workbook(stream, data_only=True, read_only=True)

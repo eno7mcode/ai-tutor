@@ -1,15 +1,45 @@
 """StudyPilot's cross-disciplinary, adaptive teaching engine."""
 import json
+import os
+import logging
 import random
 import re
 import time
+import contextlib
+import contextvars
 from groq import Groq
-from config import GROQ_API_KEY, GROQ_MODEL, GROQ_FALLBACK_MODEL
+
+try:
+    from anthropic import Anthropic  # pip install anthropic
+except Exception:  # pragma: no cover
+    Anthropic = None
+
+from config import (
+    AI_PROVIDERS,
+    ANTHROPIC_API_KEY,
+    ANTHROPIC_FAST_MODEL,
+    ANTHROPIC_MODEL,
+    ANTHROPIC_MONTHLY_BUDGET_USD,
+    ANTHROPIC_PRICE_IN,
+    ANTHROPIC_PRICE_OUT,
+    GROQ_API_KEY,
+    GROQ_FALLBACK_MODEL,
+    GROQ_FAST_MODEL,
+    GROQ_MODEL,
+)
+from db import month_spend_usd, record_ai_usage
+
+try:  # newer config.py has this setting; older copies don't, so fall back to the .env value / default
+    from config import LESSON_OVERFLOW_CAP_USD
+except ImportError:
+    LESSON_OVERFLOW_CAP_USD = float(os.getenv("LESSON_OVERFLOW_CAP_USD", "0.06"))
 from documents import chunks
 from numerics import (
     EXAMPLES,
     bisection_markdown,
     bisection_table,
+    falsi_table,
+    secant_table,
     build_verified_example,
     compile_expr,
     computed_quiz_question,
@@ -41,10 +71,67 @@ JSON_MATH_RULES = """
 """.strip()
 
 
+log = logging.getLogger("studypilot.ai")
+logging.basicConfig(level=logging.INFO)
+
+
+_groq_client = None
+_anthropic_client = None
+_ANTHROPIC_TEMPERATURE_OK = True
+# Claude Haiku 5.5 'thinks' privately by default and that thinking counts toward max_tokens, so a lesson
+# section could use the whole allowance thinking and write nothing. We switch thinking off (sent through
+# extra_body so it works with old and new SDK versions). If a model refuses that, we stop sending it.
+_ANTHROPIC_NO_THINKING_OK = True
+_ALLOW_THINKING = contextvars.ContextVar("studypilot_allow_thinking", default=False)
+
+
+@contextlib.contextmanager
+def allow_thinking():
+    """Let Claude think before answering for calls inside this block (used for the lesson plan, where accuracy
+    matters most). Thinking needs room, so these calls get a large max_tokens."""
+    token = _ALLOW_THINKING.set(True)
+    try:
+        yield
+    finally:
+        _ALLOW_THINKING.reset(token)
+# Models the provider said do not exist for this account; skipped for the rest of the run.
+_DEAD_MODELS: set = set()
+
+# Which kind of job is running: "main" (writing lesson text) or "fast" (small jobs such as
+# spelling fixes, facts, quiz packs). Set with `with llm_tier("fast"):` around a call.
+_TIER = contextvars.ContextVar("studypilot_llm_tier", default="main")
+
+
+@contextlib.contextmanager
+def llm_tier(tier: str):
+    token = _TIER.set(tier)
+    try:
+        yield
+    finally:
+        _TIER.reset(token)
+
+
 def client():
+    """Groq client (kept for older code paths)."""
+    global _groq_client
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY is missing. Add it to backend/.env and restart the server.")
-    return Groq(api_key=GROQ_API_KEY)
+    if _groq_client is None:
+        # max_retries=0: our own code decides when to wait or switch to Claude (the SDK would sleep up to 60 s).
+        _groq_client = Groq(api_key=GROQ_API_KEY, max_retries=0)
+    return _groq_client
+
+
+def _anthropic():
+    global _anthropic_client
+    if Anthropic is None:
+        raise RuntimeError("The 'anthropic' package is not installed (pip install anthropic).")
+    if not ANTHROPIC_API_KEY:
+        raise RuntimeError("ANTHROPIC_API_KEY is missing.")
+    if _anthropic_client is None:
+        # max_retries=3: on a busy moment the SDK waits the time Anthropic asks for (retry-after) and tries again.
+        _anthropic_client = Anthropic(api_key=ANTHROPIC_API_KEY, max_retries=3)
+    return _anthropic_client
 
 
 def _trim_messages(messages, max_user_chars=9000):
@@ -58,56 +145,318 @@ def _trim_messages(messages, max_user_chars=9000):
     return trimmed
 
 
-def ask_ex(messages, temperature=0.35, max_tokens=2200):
-    """Like ask() but returns (text, finish_reason, model_used)."""
-    safe_max = min(int(max_tokens or 2200), 2500)
-    models = [m for m in [GROQ_MODEL, GROQ_FALLBACK_MODEL] if m]
-    last_err = None
+def _is_rate_limit(exc) -> bool:
+    low = str(exc).lower()
+    return "429" in low or "rate_limit" in low or "rate limit" in low or "413" in low or "overloaded" in low
 
-    for idx, model_name in enumerate(models):
-        limit_chars = 9000 if idx == 0 else 4500
-        try:
-            response = client().chat.completions.create(
-                model=model_name,
-                messages=_trim_messages(messages, max_user_chars=limit_chars),
-                temperature=temperature,
-                max_tokens=safe_max if idx == 0 else min(safe_max, 1200),
-            )
-            choice = response.choices[0]
-            return (choice.message.content or "").strip(), (choice.finish_reason or "stop"), model_name
-        except Exception as exc:
-            last_err = exc
-            err_low = str(exc).lower()
-            if ("413" in err_low or "429" in err_low or "rate_limit_exceeded" in err_low) and idx < len(models) - 1:
-                continue
+
+def _retry_after_seconds(exc, default=3.0) -> float:
+    """Read Groq's suggested wait ('Please try again in 7.5s') so we wait just long enough."""
+    m = re.search(r"try again in\s+(?:(\d+)m)?\s*([\d.]+)\s*s", str(exc), re.I)
+    if m:
+        return min(60.0, float(m.group(1) or 0) * 60 + float(m.group(2)) + 0.5)
+    return default
+
+
+# Groq models whose DAILY limit is used up: {model: unix time when we may try again}.
+# Remembering this means we stop wasting time on them and go straight to the next provider.
+_GROQ_EXHAUSTED = {}
+
+
+def _wait_hint_seconds(exc) -> float:
+    """'Please try again in 1h2m3.5s' / '7m12s' / '9.5s' -> seconds (0 if not given)."""
+    m = re.search(r"try again in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:([\d.]+)s)?", str(exc), re.I)
+    if not m or not any(m.groups()):
+        return 0.0
+    h, mi, se = (float(g) if g else 0.0 for g in m.groups())
+    return h * 3600 + mi * 60 + se
+
+
+def _mark_groq_exhausted(model: str, exc) -> None:
+    wait = _wait_hint_seconds(exc)
+    if wait <= 0:  # not told: assume until the next UTC midnight
+        now = time.time()
+        wait = 86400 - (now % 86400)
+    _GROQ_EXHAUSTED[model] = time.time() + max(60.0, wait)
+    log.warning("Groq %s daily limit reached; skipping it for %.0f minutes", model, max(60.0, wait) / 60)
+
+
+def groq_models_available() -> list:
+    now = time.time()
+    models = [m for m in dict.fromkeys([GROQ_MODEL, GROQ_FALLBACK_MODEL, GROQ_FAST_MODEL]) if m]
+    return [m for m in models if f"groq:{m}" not in _DEAD_MODELS and _GROQ_EXHAUSTED.get(m, 0) <= now] if GROQ_API_KEY else []
+
+
+def anthropic_budget_left() -> float:
+    try:
+        return ANTHROPIC_MONTHLY_BUDGET_USD - month_spend_usd("anthropic")
+    except Exception:
+        return ANTHROPIC_MONTHLY_BUDGET_USD
+
+
+def _call_anthropic(messages, temperature, max_tokens, tier):
+    if anthropic_budget_left() <= 0:
+        raise RuntimeError(
+            f"Monthly Claude budget of ${ANTHROPIC_MONTHLY_BUDGET_USD:.2f} reached (set ANTHROPIC_MONTHLY_BUDGET_USD)."
+        )
+    lesson = _LESSON_BUDGET.get()
+    # Normally Claude only writes a small part of each lesson. If Groq has no capacity left today,
+    # Claude may write the whole lesson, up to the (higher) overflow ceiling.
+    if lesson is None:
+        cap = None  # not inside a lesson (facts, study pack, chat): only the monthly budget applies
+    elif groq_models_available():
+        cap = lesson["cap"]
+    else:
+        cap = max(lesson["cap"], LESSON_OVERFLOW_CAP_USD)
+    if lesson is not None and lesson["spent"] >= cap:
+        raise RuntimeError(f"This lesson's Claude limit (${cap:.3f}) is used up.")
+    model = ANTHROPIC_FAST_MODEL if tier == "fast" else ANTHROPIC_MODEL
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    convo = [{"role": m["role"], "content": m["content"]} for m in _trim_messages(messages, 14000) if m["role"] != "system"]
+    if not convo or convo[0]["role"] != "user":
+        convo.insert(0, {"role": "user", "content": "Please begin."})
+    # Claude writes longer, fuller sections than the Groq budgets were sized for; give it room to finish
+    # (cut-off sections cost more to repair than the extra tokens cost).
+    kwargs = dict(model=model, max_tokens=min(8000, int(int(max_tokens) * 1.5)), messages=convo)
+    if system:
+        kwargs["system"] = system
+    global _ANTHROPIC_TEMPERATURE_OK, _ANTHROPIC_NO_THINKING_OK
+    if _ALLOW_THINKING.get():
+        kwargs["max_tokens"] = 12000  # room to think AND write; only paid for what is used
+    elif _ANTHROPIC_NO_THINKING_OK:
+        kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+    try:
+        resp = _anthropic_create(kwargs, temperature)
+    except Exception as exc:
+        low = str(exc).lower()
+        if _ANTHROPIC_NO_THINKING_OK and (("thinking" in low and ("400" in low or "invalid" in low)) or "extra_body" in low):
+            _ANTHROPIC_NO_THINKING_OK = False
+            log.info("This Claude model does not allow thinking to be switched off; leaving it on (%s)", exc)
+            kwargs.pop("extra_body", None)
+            resp = _anthropic_create(kwargs, temperature)
+        else:
             raise
-    raise last_err
+    return _anthropic_result(resp, model, max_tokens, lesson)
+
+
+def _anthropic_create(kwargs, temperature):
+    global _ANTHROPIC_TEMPERATURE_OK
+    if _ANTHROPIC_TEMPERATURE_OK:
+        try:
+            resp = _anthropic().messages.create(**kwargs, temperature=float(temperature))
+        except TypeError as exc:
+            # Some SDK versions / newer models do not take `temperature`; remember and call without it.
+            if "temperature" not in str(exc):
+                raise
+            _ANTHROPIC_TEMPERATURE_OK = False
+            log.info("Anthropic SDK does not accept 'temperature'; calling without it from now on.")
+            resp = _anthropic().messages.create(**kwargs)
+    else:
+        resp = _anthropic().messages.create(**kwargs)
+    return resp
+
+
+def _anthropic_result(resp, model, max_tokens, lesson):
+    text = "".join(getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text")
+    if not text.strip():
+        log.warning(
+            "Claude returned no text (blocks: %s, stop_reason: %s, max_tokens: %s)",
+            [getattr(b, "type", "?") for b in (resp.content or [])], getattr(resp, "stop_reason", "?"), max_tokens,
+        )
+    usage = getattr(resp, "usage", None)
+    tin, tout = (getattr(usage, "input_tokens", 0) or 0), (getattr(usage, "output_tokens", 0) or 0)
+    cost = (tin * ANTHROPIC_PRICE_IN + tout * ANTHROPIC_PRICE_OUT) / 1_000_000
+    record_ai_usage("anthropic", model, tin, tout, cost)
+    if lesson is not None:
+        lesson["spent"] += cost
+    reason = "length" if getattr(resp, "stop_reason", "") == "max_tokens" else "stop"
+    return text.strip(), reason, model
+
+
+def _call_groq(model_name, messages, temperature, max_tokens, limit_chars):
+    extra = {}
+    if "gpt-oss" in model_name:
+        # gpt-oss is a reasoning model: its hidden "thinking" counts against max_tokens.
+        extra = {"extra_body": {"reasoning_effort": "low"}}
+    response = client().chat.completions.create(
+        model=model_name,
+        messages=_trim_messages(messages, max_user_chars=limit_chars),
+        temperature=temperature,
+        max_tokens=max_tokens,
+        **extra,
+    )
+    choice = response.choices[0]
+    usage = getattr(response, "usage", None)
+    record_ai_usage("groq", model_name, getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0), 0.0)
+    return (choice.message.content or "").strip(), (choice.finish_reason or "stop"), model_name
+
+
+# Per-call routing hints, set by the lesson builder (contextvars are safe across threads when copied).
+_PREFER = contextvars.ContextVar("studypilot_prefer_provider", default=None)  # "anthropic" | "groq" | None
+_GROQ_PIN = contextvars.ContextVar("studypilot_groq_model", default=None)  # try this Groq model first
+_LESSON_BUDGET = contextvars.ContextVar("studypilot_lesson_budget", default=None)  # {"cap": $, "spent": $}
+
+
+@contextlib.contextmanager
+def prefer_provider(provider: str | None = None, groq_model: str | None = None):
+    t1, t2 = _PREFER.set(provider), _GROQ_PIN.set(groq_model)
+    try:
+        yield
+    finally:
+        _PREFER.reset(t1)
+        _GROQ_PIN.reset(t2)
+
+
+def new_lesson_budget(cap_usd: float) -> dict:
+    """Claude spending limit for ONE lesson: {"cap": $, "spent": $}. Pass it to run_with_budget()."""
+    return {"cap": float(cap_usd), "spent": 0.0}
+
+
+def run_with_budget(budget: dict, fn, *args, **kwargs):
+    """Run fn with this lesson's Claude budget active.
+
+    The budget is switched on and off inside this single call (never across a generator `yield`),
+    because a streaming web response can resume the lesson generator in a different thread/context.
+    """
+    token = _LESSON_BUDGET.set(budget)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _LESSON_BUDGET.reset(token)
+
+
+def ask_ex(messages, temperature=0.35, max_tokens=2200):
+    """Ask the AI. Returns (text, finish_reason, model_used).
+
+    Order: the preferred provider for this call (set by prefer_provider), otherwise AI_PROVIDERS
+    (default: Groq first because it is free, Claude as a paid fallback). Groq per-minute limits are
+    WAITED OUT (they clear within seconds) instead of jumping to paid Claude. Claude is never used
+    past the monthly budget or past the current lesson's cap.
+    """
+    tier = _TIER.get()
+    prefer = _PREFER.get()
+    pin = _GROQ_PIN.get()
+    safe_max = min(int(max_tokens or 2200), 8000)  # Claude can write long sections; Groq is capped separately
+
+    order = list(AI_PROVIDERS)
+    if prefer in order:
+        order.remove(prefer)
+        order.insert(0, prefer)
+
+    attempts = []  # (label, callable, is_groq)
+    for provider in order:
+        if provider == "anthropic" and ANTHROPIC_API_KEY:
+            attempts.append(("anthropic", lambda: _call_anthropic(messages, temperature, safe_max, tier), False))
+        elif provider == "groq" and GROQ_API_KEY:
+            models = [GROQ_FAST_MODEL, GROQ_MODEL] if tier == "fast" else [GROQ_MODEL, GROQ_FALLBACK_MODEL]
+            if pin:
+                models = [pin] + models
+            usable = set(groq_models_available())
+            for i, m in enumerate(dict.fromkeys(x for x in models if x and x in usable)):
+                cap = min(safe_max, 2500)
+                chars = 9000 if i == 0 else 6000
+                attempts.append(
+                    (f"groq:{m}", lambda m=m, cap=cap, chars=chars: _call_groq(m, messages, temperature, cap, chars), True)
+                )
+    if not attempts:
+        raise RuntimeError("No AI provider is configured. Set GROQ_API_KEY and/or ANTHROPIC_API_KEY in backend/.env.")
+
+    last_err = None
+    attempts = [a for a in attempts if a[0] not in _DEAD_MODELS] or attempts
+    for label, call, is_groq in attempts:
+        for attempt in range(3):
+            try:
+                return call()
+            except Exception as exc:
+                last_err = exc
+                low = str(exc).lower()
+                log.warning("AI call failed (%s, attempt %d): %s", label, attempt + 1, exc)
+                if "model_not_found" in low or "does not exist" in low or "not_found_error" in low:
+                    _DEAD_MODELS.add(label)
+                    log.error("%s is not available to this API key. Change the model name in backend/.env.", label)
+                    break
+                daily = "per day" in low or "(tpd)" in low or "(rpd)" in low or "tokens per day" in low
+                if is_groq and _is_rate_limit(exc) and daily:
+                    _mark_groq_exhausted(label.split(":", 1)[1], exc)
+                    break
+                wait = _retry_after_seconds(exc)
+                # Per-minute limits clear quickly: wait and retry instead of jumping to another provider.
+                if _is_rate_limit(exc) and wait <= 45 and attempt < 2:
+                    time.sleep(wait if is_groq else max(wait, 8.0))
+                    continue
+                break
+    raise RuntimeError(f"AI provider error: {last_err}")
 
 
 def ask(messages, temperature=0.35, max_tokens=2200):
     return ask_ex(messages, temperature=temperature, max_tokens=max_tokens)[0]
 
 
+def _join_continuation(text: str, more: str) -> str:
+    """Glue a continuation onto cut-off text WITHOUT repeating words.
+
+    Models often restart the unfinished sentence (or line) when asked to continue, which used to print things
+    like "crosses the axis at ...crosses the axis at". We detect the overlap and keep only one copy."""
+    more_s = more.lstrip()
+    more_s = re.sub(r"^(\.\.\.|…)\s*", "", more_s)
+    if not text.strip():
+        return more_s
+    # 1) exact overlap: the end of `text` is repeated at the start of `more`
+    for k in range(min(len(text), len(more_s), 800), 11, -1):
+        if text.endswith(more_s[:k]):
+            return text + more_s[k:]
+    # 1b) the text stopped in the middle of a word ("Imag") and the model wrote the whole word again ("Imagine")
+    m_tail = re.search(r"([A-Za-z]{2,})$", text)
+    if m_tail and more_s[:1].isalpha():
+        w = m_tail.group(1)
+        first = re.match(r"[A-Za-z]+", more_s)
+        if first and first.group(0).lower().startswith(w.lower()) and len(first.group(0)) > len(w):
+            return text[: -len(w)] + more_s
+    # 2) the model restarted the last unfinished line or sentence
+    line_start = text.rfind("\n") + 1
+    sent_start = max(text.rfind(". ", line_start), text.rfind("? ", line_start), text.rfind("! ", line_start))
+    for start in ([sent_start + 2] if sent_start >= line_start else []) + [line_start]:
+        partial = text[start:].strip()
+        probe = re.sub(r"^[-*\d.)\s]+", "", partial)[:30]
+        if len(probe) >= 12 and probe in more_s[: len(partial) + 40]:
+            pos = more_s.find(probe)
+            prefix = text[:start]
+            lead = re.match(r"^[-*\d.)\s]+", partial)
+            # keep the bullet/number marker of the original line, take the restarted text from `more`
+            return prefix + (lead.group(0) if lead and not more_s[:pos].strip() else "") + more_s[pos:] if pos > 0 else prefix + more_s
+    if re.match(r"(#{1,6}\s|[-*]\s|\d+[.)]\s|\||>|\$\$)", more_s):
+        return text.rstrip() + "\n\n" + more_s  # a new block (heading, list, table, formula) starts on its own line
+    glue = "" if (text[-1:].isspace() or more_s[:1] in (".", ",", ";", ":", ")")) else (" " if not text.endswith("\n") else "")
+    return text.rstrip(" ") + glue + more_s
+
+
 def ask_complete(messages, temperature=0.35, max_tokens=900, max_continuations=2):
     """Ask, and if cut off (finish_reason == 'length'), continue cleanly."""
     text, reason, _ = ask_ex(messages, temperature=temperature, max_tokens=max_tokens)
+    if not text.strip() and reason == "length":
+        # Nothing written before the limit (the model spent it all thinking): try once with double the room.
+        text, reason, _ = ask_ex(messages, temperature=temperature, max_tokens=min(8000, int(max_tokens) * 2))
+    if not text.strip():
+        return ""
     tries = 0
     while reason == "length" and tries < max_continuations:
         tries += 1
+        tail = text[-300:]
         more, reason, _ = ask_ex(
             list(messages)
             + [
                 {"role": "assistant", "content": text},
                 {
                     "role": "user",
-                    "content": "Continue exactly where you stopped. Do not repeat anything. Finish the section.",
+                    "content": "You were cut off. Your text ends with:\n<<<" + tail + ">>>\n"
+                    "Continue from EXACTLY that point, even mid-sentence. Do NOT repeat any of those words, do NOT "
+                    "restart the section, do NOT re-introduce the topic or write a new analogy. Finish the sections.",
                 },
             ],
             temperature=temperature,
             max_tokens=max_tokens,
         )
-        glue = "" if (text[-1:].isspace() or more[:1].isspace()) else " "
-        text = text.rstrip() + glue + more
+        text = _join_continuation(text, strip_meta_talk(more))
     if reason == "length":
         cut = text.rfind("\n")
         if cut > 0:
@@ -115,8 +464,26 @@ def ask_complete(messages, temperature=0.35, max_tokens=900, max_continuations=2
     return text
 
 
+_META = re.compile(
+    r"(?im)^[^\n]*\b(I can'?t see|I cannot see|I don'?t have (access to )?(the|any) (earlier|previous)|can'?t (pick up|continue) "
+    r"(mid|from)|empty placeholder|Here (is|are) the (full|complete) (section|sections|text)|written from the start|"
+    r"starting from the heading|as an AI|I apologi[sz]e|blueprint|teacher'?s (notes|plan)|research notes say|"
+    r"I recommend recheck)[^\n]*\n?"
+)
+
+
+def strip_meta_talk(text: str) -> str:
+    """Remove lines where the model talks about itself ("I can't see the earlier part…") instead of teaching."""
+    return _META.sub("", text or "").strip("\n")
+
+
 def fix_dangling_math(text: str) -> str:
     """Remove unbalanced $ / $$ so the frontend never shows half a formula."""
+    # Models sometimes write \[ ... \] and \( ... \) instead of dollars. Convert them first, so a formula that
+    # was cut off mid-way (an opening \[ with no partner) is caught and removed like a dangling $$.
+    text = re.sub(r"\\\[(.*?)\\\]", lambda m: "\n$$\n" + m.group(1).strip() + "\n$$\n", text or "", flags=re.S)
+    text = re.sub(r"\\\((.*?)\\\)", lambda m: "$" + m.group(1).strip() + "$", text, flags=re.S)
+    text = text.replace("\\[", "\n$$\n").replace("\\]", "\n$$\n")
     out, in_block, open_idx = [], False, None
     for line in (text or "").split("\n"):
         if line.count("$$") % 2 == 1:
@@ -242,16 +609,19 @@ def _rank_chunks(topic, notes, limit=5):
 ACCURACY_GUARDRAIL = (
     "ACCURACY & EXAMPLE RULES: State facts, definitions, mechanisms, and calculations accurately "
     "for the requested subject. Always give concrete examples and break down solutions step by step "
-    "with explicit intermediate results and why each step is taken. Never guess or fabricate unverified numbers."
+    "with explicit intermediate results and why each step is taken. Never guess or fabricate unverified numbers. "
+    "Before writing any derivative value, series coefficient, sign or numeric result, recompute it; an example "
+    "that contradicts a formula stated elsewhere in the lesson is a serious error. If unsure of a value, leave it out."
 )
 
 
-def _section(system, user, max_tokens=900, f=None):
-    """Generate ONE lesson section. Returns '' on failure so no empty heading is shown."""
+def _section(system, user, max_tokens=900, f=None, errors=None):
+    """Generate ONE lesson section. Returns '' on failure so no empty heading is shown.
+    The failure reason is appended to `errors` so the caller can report it."""
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     for attempt in range(2):
         try:
-            text = fix_dangling_math(ask_complete(msgs, max_tokens=max_tokens))
+            text = fix_dangling_math(strip_meta_talk(ask_complete(msgs, max_tokens=max_tokens)))
             if f is not None:
                 bad = find_wrong_claims(text, f)
                 if bad and attempt == 0:
@@ -267,10 +637,10 @@ def _section(system, user, max_tokens=900, f=None):
                     text = "\n".join(lines)
             return text
         except Exception as exc:
-            if attempt == 0 and ("429" in str(exc) or "rate" in str(exc).lower()):
-                time.sleep(2.5)
-                continue
-            return ""
+            log.error("Lesson section failed: %s", exc)
+            if errors is not None:
+                errors.append(str(exc))
+            return ""  # ask_ex already retried and fell back
     return ""
 
 
@@ -285,6 +655,14 @@ def _practice_from_code(topic_kind, skip_expr):
             rows = bisection_table(f, ex["a"], ex["b"], tol=1e-3)
             ans = f"root \u2248 ${rows[-1]['c']:.4f}$ after {len(rows)} iterations (tolerance $10^{{-3}}$)"
             q = f"Use bisection on $f(x)={ex['latex']}$ over $[{ex['a']:g},{ex['b']:g}]$ with tolerance $10^{{-3}}$."
+        elif topic_kind == "falsi":
+            rows = falsi_table(f, ex["a"], ex["b"], tol=1e-6)
+            ans = f"root \u2248 ${rows[-1]['c']:.5f}$ after {len(rows)} iterations"
+            q = f"Use Regula Falsi on $f(x)={ex['latex']}$ over $[{ex['a']:g},{ex['b']:g}]$ until $|f(c)|<10^{{-6}}$."
+        elif topic_kind == "secant":
+            rows = secant_table(f, ex["a"], ex["b"], tol=1e-6)
+            ans = f"root \u2248 ${rows[-1]['x_next']:.5f}$ after {len(rows)} iterations"
+            q = f"Use the secant method on $f(x)={ex['latex']}$ with $x_0={ex['a']:g}$, $x_1={ex['b']:g}$ (tolerance $10^{{-6}}$)."
         elif topic_kind == "simpson":
             n_p = int(ex.get("n_panels", 6))
             rows = simpson_table(f, ex["a"], ex["b"], n_panels=n_p)
@@ -338,56 +716,49 @@ def teach(
     f = compile_expr(v["example"]["expr"]) if (v and v.get("example", {}).get("expr")) else None
 
     parts = []
+    errors = []
     answer_key_items = []
 
     def add(title, body):
         if body and body.strip():
-            parts.append(f"## {title}\n\n{body.strip()}")
+            parts.append(f"## {title}\n\n{body.strip()}" if title else body.strip())
 
-    add(
-        "Lesson map & objectives",
-        _section(
-            system,
-            f"""{ctx}
-Write: (1) 4-6 bullet objectives starting with "You will be able to ...", then (2) ONE relatable everyday analogy
-(3-4 sentences) with a quick concrete mini-example showing how the analogy works, ending with ONE Socratic
-guiding question ("*Guiding question:* ..."). Do NOT print the answer right beneath the question.
-{material}""",
-            700,
-        ),
-    )
-    answer_key_items.append(
-        f"- **Analogy check-in:** Focus on how the everyday analogy mirrors the core trade-off or mechanism in {topic} without carrying over irrelevant details."
+    typo_rule = (
+        f'If "{topic}" looks misspelled (e.g. "Tayolr series"), silently use the correct standard name '
+        "everywhere and teach that topic."
     )
 
-    add(
-        "Core concepts & definitions",
-        _section(
-            system,
-            f"""{ctx}
-Write: a clean Markdown pipe table "| Term or Symbol | Meaning / Role | Quick Example |" defining key terms, symbols,
-or concepts for {topic}, then explain the governing principle or mechanism in 2-3 sentences, then end with ONE
-"*Check-in question:*" without placing the answer right below it.
-{material}""",
-            850,
-        ),
-    )
-    answer_key_items.append(
-        f"- **Core principle check-in:** Check prerequisites, definitions, and boundary conditions before applying {topic}."
-    )
+    # Call 1 of 3: objectives + core concepts + method (one call instead of three).
+    core = _section(
+        system.replace("Write ONLY the requested section body (no section heading", "Write ONLY the requested sections (use exactly the ## headings given"),
+        f"""{ctx}
+{typo_rule}
+Write these three sections, each starting with the exact Markdown heading shown:
 
-    add(
-        "Step-by-step method",
-        _section(
-            system,
-            f"""{ctx}
-Write how to analyze or solve problems on {topic} as a clear numbered list (4-7 steps). For each step, state what to
-do and why it matters. After the list add one line "Guiding thought:" explaining why this sequence works.
-Do NOT put full multi-step worked solutions here—those belong in Worked examples.
+## Lesson map & objectives
+4-6 bullet objectives starting with "You will be able to ...", then ONE relatable everyday analogy (3-4 sentences)
+with a quick concrete mini-example, ending with ONE line "*Guiding question:* ..." (no answer under it).
+
+## Core concepts & definitions
+A Markdown pipe table "| Term or Symbol | Meaning / Role | Quick Example |" for the key terms of {topic}, then the
+governing principle, formula or mechanism in 2-4 sentences (with the actual formula if one exists), then ONE
+"*Check-in question:*" (no answer under it).
+
+## Step-by-step method
+A numbered list (4-7 steps) for solving problems on {topic}; for each step say what to do and why. Then one line
+"Guiding thought:" explaining why this order works. No full worked solutions here.
 {material}""",
-            750,
-        ),
+        2000,
+        errors=errors,
     )
+    if core.strip():
+        parts.append(core.strip())
+        answer_key_items.append(
+            f"- **Analogy check-in:** Focus on how the everyday analogy mirrors the core mechanism of {topic} without carrying over irrelevant details."
+        )
+        answer_key_items.append(
+            f"- **Core principle check-in:** Check prerequisites, definitions, and boundary conditions before applying {topic}."
+        )
 
     if v and v["kind"] in {"bisection", "simpson", "newton"}:
         ex = v["example"]
@@ -405,6 +776,7 @@ plus a second quick contrast example showing what happens with a different inter
 Socratic question. Do NOT write a full iteration table.""",
                 650,
                 f,
+                errors=errors,
             )
             outro = _section(
                 system,
@@ -414,6 +786,7 @@ final interval half-width = {v['final_half_width']:.6f}, stopped because {v['sto
 Write 3-4 sentences interpreting the table using ONLY these numbers, then ask one check-in question.""",
                 500,
                 f,
+                errors=errors,
             )
             table_title = "Iteration table (computed and verified by code)"
         elif v["kind"] == "simpson":
@@ -429,6 +802,7 @@ Write the SETUP and break down how step size $h$, subinterval nodes, and weights
 plus a second quick example with a different panel count or interval, and ask one Socratic question. Do NOT write a table.""",
                 650,
                 f,
+                errors=errors,
             )
             outro = _section(
                 system,
@@ -437,6 +811,7 @@ VERIFIED results: n={v['n_panels']} panels, approximation ≈ {v['approx']:.6f},
 Write 3-4 sentences interpreting the table and comparing approximation vs exact value, then ask one check-in question.""",
                 500,
                 f,
+                errors=errors,
             )
             table_title = "Simpson quadrature table (computed and verified by code)"
         else:
@@ -452,6 +827,7 @@ Write the SETUP and break down step 0 and step 1 clearly (evaluating $f$, $f'$, 
 example showing how a poor starting point or near-zero derivative affects the step, and ask one Socratic question. Do NOT write a table.""",
                 650,
                 f,
+                errors=errors,
             )
             outro = _section(
                 system,
@@ -460,6 +836,7 @@ VERIFIED results: {v['iterations']} iterations, root ≈ {v['root']:.8f}, f(root
 Write 3-4 sentences interpreting the table using ONLY these numbers, then ask one check-in question.""",
                 500,
                 f,
+                errors=errors,
             )
             table_title = "Iteration table (computed and verified by code)"
         body = "\n\n".join(x for x in [intro, f"**{table_title}**\n\n{v['table_md']}", outro] if x)
@@ -470,49 +847,52 @@ Write 3-4 sentences interpreting the table using ONLY these numbers, then ask on
             _section(
                 system,
                 f"""{ctx}
+{typo_rule}
 Provide **TWO** complete, concrete worked examples for {topic} tailored to {subject or 'the discipline'} and {education_level}:
-- **Example 1 (Foundational Walkthrough):** A clear, standard case. Number each step (1, 2, 3, ...), show the exact working/values, and explain *why* each step is done.
+- **Example 1 (Foundational Walkthrough):** A clear, standard case with real numbers or a real case. Number each step (1, 2, 3, ...), show the exact working/values, and explain *why* each step is done.
 - **Example 2 (Applied or Edge-Case Walkthrough):** A slightly richer or boundary/pitfall case on {topic}. Number each step clearly and explain how it differs from Example 1.
 End with a concise one-sentence takeaway.
-{material}""",
-                1250,
+{retrieved[:1200]}""",
+                1800,
+                errors=errors,
             ),
         )
 
-    add(
-        "Common mistakes & quick recap",
-        _section(
-            system,
-            f"""{ctx}
-Write: 4-5 bullets "Common mistake: ... -> Fix: ..." with a brief concrete example for {topic}, then a 3-5 bullet quick recap.
-{material}""",
-            750,
-        ),
-    )
-
-    concept_q = _section(
-        system,
+    # Call 3 of 3: mistakes + recap + practice (one call instead of two).
+    wrap = _section(
+        system.replace("Write ONLY the requested section body (no section heading", "Write ONLY the requested sections (use exactly the ## headings given"),
         f"""{ctx}
-Write 3 practice questions on {topic} of increasing difficulty (basic concept, step-by-step application, and tricky/edge case),
+{typo_rule}
+Write these two sections, each starting with the exact Markdown heading shown:
+
+## Common mistakes & quick recap
+4-5 bullets "Common mistake: ... -> Fix: ..." each with a brief concrete example for {topic}, then a 3-5 bullet quick recap.
+
+## Practice questions
+3 practice questions on {topic} of increasing difficulty (basic concept, step-by-step application, tricky/edge case),
 each followed by a one-line hint starting with "*Hint:*". Do not give final answers.""",
-        600,
+        1300,
+        errors=errors,
     )
+    if wrap.strip():
+        parts.append(wrap.strip())
     if v and v["kind"] in {"bisection", "simpson", "newton"}:
         try:
-            concept_q = (
-                concept_q
-                + "\n\n**Computation practice (answers verified by code)**\n\n"
-                + _practice_from_code(v["kind"], v["example"]["expr"])
+            add(
+                "Computation practice (answers verified by code)",
+                _practice_from_code(v["kind"], v["example"]["expr"]),
             )
         except Exception:
             pass
-    add("Practice questions", concept_q)
 
-    if answer_key_items:
-        add("Check-in answer key (try questions first)", "\n".join(answer_key_items))
-
-    if not parts:
-        raise RuntimeError("The AI could not build the lesson right now (rate limit?). Please try again in a moment.")
+    # Only add the canned answer key when the AI actually produced lesson content.
+    # Before, this key was ALWAYS added, so a lesson where every AI call failed came back
+    # as just the answer key and the error was never shown.
+    if not core.strip() and not wrap.strip() and not any(p.startswith("## Worked examples") for p in parts):
+        reason = errors[-1] if errors else "unknown error"
+        raise RuntimeError(f"The AI could not build this lesson. {reason}")
+    # The old canned "Check-in answer key" (same two generic lines for every topic) was removed:
+    # it added nothing and made failed lessons look like real ones.
     return "\n\n".join(parts)
 
 
@@ -1076,3 +1456,33 @@ Return ONLY JSON: {{"accuracy":80,"completeness":75,"misconception_tag":"None","
         }
     except Exception:
         raise RuntimeError("Could not grade the explanation right now.")
+
+def provider_status() -> dict:
+    """Tiny test call to every configured model, so the owner can see at a glance what works right now."""
+    out = {"groq": {}, "anthropic": {}, "groq_skipped_until": {}}
+    ping = [{"role": "user", "content": "Reply with the single word: ok"}]
+    now = time.time()
+    for m, until in _GROQ_EXHAUSTED.items():
+        if until > now:
+            out["groq_skipped_until"][m] = f"{(until - now) / 60:.0f} more minutes (daily limit)"
+    if GROQ_API_KEY:
+        for m in [x for x in dict.fromkeys([GROQ_MODEL, GROQ_FALLBACK_MODEL, GROQ_FAST_MODEL]) if x]:
+            try:
+                text, _, _ = _call_groq(m, ping, 0, 200, 2000)
+                out["groq"][m] = "working"
+            except Exception as exc:
+                out["groq"][m] = f"NOT working: {str(exc)[:300]}"
+    else:
+        out["groq"] = "GROQ_API_KEY is not set"
+    if ANTHROPIC_API_KEY:
+        left = anthropic_budget_left()
+        out["anthropic"]["monthly_budget_usd"] = ANTHROPIC_MONTHLY_BUDGET_USD
+        out["anthropic"]["spent_this_month_usd"] = round(ANTHROPIC_MONTHLY_BUDGET_USD - left, 4)
+        try:
+            _call_anthropic(ping, 0, 20, "main")
+            out["anthropic"][ANTHROPIC_MODEL] = "working"
+        except Exception as exc:
+            out["anthropic"][ANTHROPIC_MODEL] = f"NOT working: {str(exc)[:300]}"
+    else:
+        out["anthropic"] = "ANTHROPIC_API_KEY is not set"
+    return out
