@@ -5210,3 +5210,59 @@ html[data-theme='light'] #root {
   outline: 2px solid #6d5efc;
   outline-offset: 1px;
 }
+
+.trial-optional {
+  font-weight: 500;
+  color: #6b7280;
+}
+
+/* ---- PDF download: the hidden white page the PDF is made from ---- */
+.pdf-export-host .pdf-sheet {
+  display: block;
+  min-height: 0;
+  padding: 0 4px;
+  background: #ffffff;
+  color: #111827;
+  font-size: 15px;
+}
+
+.pdf-export-host .lesson-chunk {
+  content-visibility: visible;
+}
+
+.pdf-export-host .no-print,
+.pdf-export-host button {
+  display: none !important;
+}
+
+.pdf-export-host .pdf-title {
+  padding: 0 0 12px;
+  margin-bottom: 12px;
+  border-bottom: 2px solid #6d5efc;
+}
+
+.pdf-export-host .pdf-title h1 {
+  margin: 0 0 4px;
+  font-family: 'Instrument Serif', Georgia, serif;
+  font-size: 34px;
+  font-weight: 400;
+  color: #111827;
+}
+
+.pdf-export-host .pdf-title p {
+  margin: 0;
+  color: #6b7280;
+  font-size: 13px;
+}
+
+.pdf-export-host .pdf-refs {
+  margin-top: 18px;
+  font-size: 12px;
+  color: #374151;
+  word-break: break-all;
+}
+
+.pdf-export-host * {
+  animation: none !important;
+  transition: none !important;
+}

@@ -1474,7 +1474,7 @@ export function TrialGate({ apiBase = '', studentId, children }) {
     setSending(true)
     setError('')
     try {
-      const res = await post('/api/trial/join', { student_id: studentId, name, code })
+      const res = await post('/api/trial/join', { student_id: studentId, name, code, contact })
       if (res.joined) setStatus((s) => ({ ...s, joined: true, name: res.name, number: res.number, justJoined: true }))
       else if (res.full) setFull(true)
     } catch (err) {
@@ -1526,6 +1526,10 @@ export function TrialGate({ apiBase = '', studentId, children }) {
             <label>
               Your name
               <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Ada" autoFocus />
+            </label>
+            <label>
+              WhatsApp number <span className="trial-optional">(optional, so we can ask how it went)</span>
+              <input value={contact} onChange={(e) => setContact(e.target.value)} placeholder="e.g. 0803 123 4567" inputMode="tel" />
             </label>
             {status.needs_code && (
               <label>

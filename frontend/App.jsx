@@ -3,6 +3,7 @@ import confetti from 'canvas-confetti'
 import GameHub from './Games'
 import { pickSimulation } from './Simulations'
 import { ConceptMapView, ExamCountdown, ExamStudio, FeedbackButton, MyNotesView, TrialGate, ProgressDashboard, loadJSON, saveJSON } from './Studio'
+import { createRoot } from 'react-dom/client'
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import './App.css'
@@ -1725,9 +1726,64 @@ function StudyPilotWorkspace() {
     window.speechSynthesis.speak(utter)
   }
 
-  function handleDownloadPdf() {
-    setExploreTab('lesson')
-    setTimeout(() => window.print(), 350)
+  const [pdfProgress, setPdfProgress] = useState(null) // null = idle, 0-100 while making the PDF
+
+  async function handleDownloadPdf() {
+    if (pdfProgress !== null || !currentLessonText) return
+    setPdfProgress(0)
+    const title = currentTopicTitle || 'Lesson'
+    const safeName = `${title.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'lesson'}-StudyPilot.pdf`
+    const sourcesForPdf = activeSources.slice(0, 12)
+    const videosForPdf = activeVideos.slice(0, 8)
+    try {
+      const { downloadLessonPdf } = await import('./pdfExport')
+      await downloadLessonPdf({
+        fileName: safeName,
+        onProgress: (p) => setPdfProgress(p),
+        renderInto: (node) =>
+          new Promise((resolve) => {
+            const root = createRoot(node)
+            root.render(
+              <div className="app-shell theme-light pdf-sheet">
+                <div className="pdf-block pdf-title">
+                  <h1>{title}</h1>
+                  <p>
+                    StudyPilot lesson notes · {subject} ({educationLevel}) · {new Date().toLocaleDateString()}
+                  </p>
+                </div>
+                <LessonMarkdown content={currentLessonText} />
+                {(sourcesForPdf.length > 0 || videosForPdf.length > 0) && (
+                  <div className="pdf-block pdf-refs">
+                    <h2>References and videos</h2>
+                    <ol>
+                      {sourcesForPdf.map((s, i) => (
+                        <li key={`s${i}`}>
+                          {s.title || s.source} — {s.url}
+                        </li>
+                      ))}
+                      {videosForPdf.map((v, i) => (
+                        <li key={`v${i}`}>
+                          Video: {v.title}
+                          {v.channel ? ` (${v.channel})` : ''} — {v.url}
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
+              </div>
+            )
+            setTimeout(() => resolve(() => root.unmount()), 500)
+          }),
+      })
+      addXp?.(5, 'Saved a lesson as PDF')
+    } catch (err) {
+      // library missing, old phone or out of memory: use the browser's own "Save as PDF" instead
+      console.warn('[StudyPilot] direct PDF download failed, opening print instead:', err)
+      setExploreTab('lesson')
+      setTimeout(() => window.print(), 350)
+    } finally {
+      setPdfProgress(null)
+    }
   }
 
   async function refresh() {
@@ -2780,9 +2836,9 @@ function StudyPilotWorkspace() {
                   type="button"
                   className="secondary-btn"
                   onClick={handleDownloadPdf}
-                  disabled={!currentLessonText}
+                  disabled={!currentLessonText || pdfProgress !== null}
                 >
-                  Save as PDF
+                  {pdfProgress !== null ? `Making PDF… ${pdfProgress}%` : 'Download PDF'}
                 </button>
                 <select
                   className="lang-select"
