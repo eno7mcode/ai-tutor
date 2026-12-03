@@ -20,7 +20,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-from db import connection
+from db import USING_POSTGRES, connection
 
 log = logging.getLogger("studypilot.trial")
 router = APIRouter()
@@ -49,6 +49,9 @@ def init_trial_tables():
             joined_at TEXT DEFAULT CURRENT_TIMESTAMP, last_seen TEXT DEFAULT CURRENT_TIMESTAMP,
             lessons INTEGER DEFAULT 0, actions INTEGER DEFAULT 0, last_action TEXT DEFAULT '')"""
         )
+        cols = [r[1] for r in db.execute("PRAGMA table_info(testers)")]
+        if "contact" not in cols:  # older databases: add the WhatsApp column without losing anyone
+            db.execute("ALTER TABLE testers ADD COLUMN contact TEXT DEFAULT ''")
         db.execute(
             """CREATE TABLE IF NOT EXISTS waitlist (
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, contact TEXT,
@@ -128,6 +131,7 @@ class JoinRequest(BaseModel):
     student_id: str
     name: str = ""
     code: str = ""
+    contact: str = ""
 
 
 class WaitlistRequest(BaseModel):
@@ -170,8 +174,9 @@ def trial_join(req: JoinRequest):
             log.info("TRIAL FULL  %s tried to join (all %d places taken)", name, _max())
             return {"joined": False, "full": True, "max": _max()}
         number = taken + 1
-        db.execute("INSERT INTO testers(student_id, number, name) VALUES(?,?,?)", (sid, number, name))
-    log.info("NEW TESTER #%d joined: %s   (%d of %d places now taken)", number, name, number, _max())
+        contact = (req.contact or "").strip()[:60]
+        db.execute("INSERT INTO testers(student_id, number, name, contact) VALUES(?,?,?,?)", (sid, number, name, contact))
+    log.info("NEW TESTER #%d joined: %s %s  (%d of %d places now taken)", number, name, f"({contact})" if contact else "", number, _max())
     return {"joined": True, "name": name, "number": number}
 
 
@@ -204,6 +209,19 @@ def trial_report(key: str = ""):
     return {"max": _max(), "testers": testers, "waitlist": waiting, "feedback": fb}
 
 
+def _wa(contact: str) -> str:
+    """Show a phone number as a tap-to-chat WhatsApp link (Nigerian 080... numbers become 23480...)."""
+    c = (contact or "").strip()
+    if not c:
+        return "<span style='color:#9ca3af'>—</span>"
+    digits = "".join(ch for ch in c if ch.isdigit())
+    if "@" in c or len(digits) < 7:
+        return html.escape(c)
+    if digits.startswith("0") and len(digits) == 11:
+        digits = "234" + digits[1:]
+    return f"<a href='https://wa.me/{digits}' target='_blank'>{html.escape(c)}</a>"
+
+
 @router.get("/admin", response_class=HTMLResponse)
 def admin_page(key: str = ""):
     """Owner dashboard: open /admin?key=YOUR_FEEDBACK_ADMIN_KEY on your phone. Refreshes every 30 seconds."""
@@ -213,15 +231,18 @@ def admin_page(key: str = ""):
     e = html.escape
     names = {t["student_id"]: t["name"] for t in data["testers"]}
     rows = "".join(
-        f"<tr><td>#{t['number']}</td><td><b>{e(t['name'] or '')}</b></td><td>{e(t['joined_at'] or '')}</td>"
+        f"<tr><td>#{t['number']}</td><td><b>{e(t['name'] or '')}</b></td><td>{_wa(t.get('contact') or '')}</td><td>{e(t['joined_at'] or '')}</td>"
         f"<td>{e(t['last_seen'] or '')}</td><td>{t['lessons']}</td><td>{t['actions']}</td><td>{e(t['last_action'] or '')}</td></tr>"
         for t in data["testers"]
-    ) or "<tr><td colspan=7>Nobody has joined yet.</td></tr>"
-    wait = "".join(f"<li>{e(w['name'])} · {e(w['contact'])} · {e(w['created_at'])}</li>" for w in data["waitlist"]) or "<li>Empty</li>"
+    ) or "<tr><td colspan=8>Nobody has joined yet.</td></tr>"
+    wait = "".join(f"<li>{e(w['name'])} · {_wa(w['contact'])} · {e(w['created_at'])}</li>" for w in data["waitlist"]) or "<li>Empty</li>"
     faces = {1: "😣", 2: "😕", 3: "😐", 4: "🙂", 5: "😍"}
+    contacts = {x["student_id"]: (x.get("contact") or "") for x in data["testers"]}
     fbs = "".join(
-        f"<li>{faces.get(f['rating'], '')} <b>{e(names.get(f['student_id'], f['contact'] or 'someone'))}</b> "
-        f"<small>({e(f['created_at'])}, {e(f['page'] or '')}{', ' + e(f['topic']) if f['topic'] else ''})</small><br>{e(f['message'] or '')}</li>"
+        f"<li>{faces.get(f['rating'], '')} {f['rating'] or ''}/5 <b>{e(names.get(f['student_id'], 'someone'))}</b> "
+        f"{_wa(f['contact'] or contacts.get(f['student_id'], ''))} "
+        f"<small>({e(f['created_at'])}, {e(f['page'] or '')}{', ' + e(f['topic']) if f['topic'] else ''})</small>"
+        f"<br>{e(f['message'] or '') or '<i>(no written comment)</i>'}</li>"
         for f in data["feedback"]
     ) or "<li>No feedback yet.</li>"
     taken = len(data["testers"])
@@ -233,8 +254,9 @@ td,th{{border:1px solid #e5e7eb;padding:6px;text-align:left}}th{{background:#eef
 .card{{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:12px;margin:12px 0;overflow-x:auto}}</style></head><body>
 <h1>StudyPilot · early testing</h1>
 <div class="card"><span class="big">{taken} / {data['max']}</span> places taken · {len(data['waitlist'])} on the waiting list
-<br><small>Mode: {'ON (limited)' if _mode_on() else 'OFF (open to everyone)'} · times are UTC · page refreshes every 30 s</small></div>
-<div class="card"><h3>Testers</h3><table><tr><th>#</th><th>Name</th><th>Joined</th><th>Last active</th><th>Lessons</th><th>Actions</th><th>Last thing they did</th></tr>{rows}</table></div>
+<br><small>Mode: {'ON (limited)' if _mode_on() else 'OFF (open to everyone)'} · times are UTC · page refreshes every 30 s</small>
+<br><small>Storage: {'<b style="color:#047857">Postgres database (kept safely across restarts)</b>' if USING_POSTGRES else '<b style="color:#b91c1c">Local file: on Snap Deploy this is WIPED on every restart. Set DATABASE_URL.</b>'}</small></div>
+<div class="card"><h3>Testers</h3><table><tr><th>#</th><th>Name</th><th>WhatsApp</th><th>Joined</th><th>Last active</th><th>Lessons</th><th>Actions</th><th>Last thing they did</th></tr>{rows}</table></div>
 <div class="card"><h3>Feedback</h3><ul>{fbs}</ul></div>
 <div class="card"><h3>Waiting list</h3><ul>{wait}</ul></div>
 </body></html>"""

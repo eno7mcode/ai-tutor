@@ -1,19 +1,174 @@
 import json
+import os
+import re
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from config import DATABASE_PATH
 
 
+# ---------------------------------------------------------------------------
+# Where the data lives
+#   - On your PC (no DATABASE_URL): a SQLite file, exactly as before.
+#   - On the server: set DATABASE_URL to a Postgres database (Neon, Supabase, SnapDeploy add-on...).
+#     Container files are wiped on every restart, so the server MUST use Postgres or testers, feedback,
+#     progress and the lesson library disappear.
+# All SQL in this project is written once, SQLite-style; _pg_sql() translates it for Postgres.
+# ---------------------------------------------------------------------------
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+USING_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+
+_PG_NOW = "to_char(now() at time zone 'utc', 'YYYY-MM-DD HH24:MI:SS')"
+# tables with an automatic numeric id: INSERTs into them get "RETURNING id" so cur.lastrowid works
+_SERIAL_TABLES = {
+    "progress", "timetable", "learning_paths", "revision_queue", "mastery_events", "misconception_logs",
+    "confidence_logs", "ai_usage", "feedback", "waitlist",
+}
+
+
+def _pg_sql(sql: str, has_params: bool) -> str:
+    """Translate this project's SQLite SQL into Postgres SQL."""
+    m = re.match(r"\s*PRAGMA\s+table_info\((\w+)\)", sql, re.I)
+    if m:  # rows look like PRAGMA's: row[1] is the column name
+        return (
+            "SELECT ordinal_position, column_name FROM information_schema.columns "
+            f"WHERE table_schema = current_schema() AND table_name = '{m.group(1).lower()}'"
+        )
+    q = re.sub(r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "SERIAL PRIMARY KEY", sql, flags=re.I)
+    q = re.sub(r"\bREAL\b", "DOUBLE PRECISION", q)
+    q = re.sub(
+        r"datetime\('now',\s*'-(\d+) days'\)",
+        lambda mm: f"to_char(now() at time zone 'utc' - interval '{mm.group(1)} days', 'YYYY-MM-DD HH24:MI:SS')",
+        q,
+    )
+    q = re.sub(r"\bCURRENT_TIMESTAMP\b", _PG_NOW, q)  # same 'YYYY-MM-DD HH:MM:SS' text format as SQLite
+    if has_params:
+        q = q.replace("%", "%%").replace("?", "%s")
+    return q
+
+
+class _Row(tuple):
+    """Behaves like sqlite3.Row: row[0], row['name'], dict(row), unpacking."""
+
+    def __new__(cls, values, columns):
+        obj = super().__new__(cls, values)
+        obj._cols = columns
+        return obj
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return tuple.__getitem__(self, self._cols.index(key))
+        return tuple.__getitem__(self, key)
+
+    def keys(self):
+        return list(self._cols)
+
+
+class _PgCursor:
+    def __init__(self, cur, lastrowid=None):
+        self._cur = cur
+        self.lastrowid = lastrowid
+        self._cols = [d[0] for d in cur.description] if cur.description else []
+
+    def fetchone(self):
+        if not self._cols:
+            return None
+        r = self._cur.fetchone()
+        return _Row(r, self._cols) if r is not None else None
+
+    def fetchall(self):
+        if not self._cols:
+            return []
+        return [_Row(r, self._cols) for r in self._cur.fetchall()]
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+class _PgConnection:
+    def __init__(self, raw):
+        self.raw = raw
+
+    def execute(self, sql, params=()):
+        params = tuple(params) if params else None
+        q = _pg_sql(sql, bool(params))
+        ins = re.match(r"\s*INSERT\s+INTO\s+(\w+)", q, re.I)
+        want_id = bool(ins) and ins.group(1).lower() in _SERIAL_TABLES and "RETURNING" not in q.upper()
+        if want_id:
+            q = q.rstrip().rstrip(";") + " RETURNING id"
+        cur = self.raw.cursor()
+        cur.execute(q, params)
+        rid = None
+        if want_id:
+            row = cur.fetchone()
+            rid = row[0] if row else None
+        return _PgCursor(cur, rid)
+
+    def commit(self):
+        self.raw.commit()
+
+
+_pg_pool = None
+_pg_lock = threading.Lock()
+
+
+def _pool():
+    global _pg_pool
+    with _pg_lock:
+        if _pg_pool is None:
+            import psycopg2.pool  # only needed on the server (see requirements.txt)
+
+            _pg_pool = psycopg2.pool.ThreadedConnectionPool(1, 15, DATABASE_URL, connect_timeout=15)
+    return _pg_pool
+
+
+def _healthy_pg_connection():
+    """Get a pooled connection, replacing it if the database closed it while idle (Neon does this)."""
+    pool = _pool()
+    for _ in range(3):
+        raw = pool.getconn()
+        try:
+            if not raw.closed:
+                cur = raw.cursor()
+                cur.execute("SELECT 1")
+                cur.fetchone()
+                raw.rollback()
+                return raw
+        except Exception:
+            pass
+        pool.putconn(raw, close=True)
+    raise RuntimeError("Could not connect to the database (DATABASE_URL). Check the address and that the database is awake.")
+
+
 @contextmanager
 def connection():
-    conn = sqlite3.connect(DATABASE_PATH)
-    conn.row_factory = sqlite3.Row
+    if not USING_POSTGRES:
+        conn = sqlite3.connect(DATABASE_PATH)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+        return
+    raw = _healthy_pg_connection()
+    broken = False
     try:
-        yield conn
-        conn.commit()
+        yield _PgConnection(raw)
+        raw.commit()
+    except Exception:
+        try:
+            raw.rollback()
+        except Exception:
+            broken = True
+        raise
     finally:
-        conn.close()
+        _pool().putconn(raw, close=broken or bool(raw.closed))
+
+
+def database_kind() -> str:
+    return "postgres" if USING_POSTGRES else f"sqlite ({DATABASE_PATH})"
 
 
 def init_db():
@@ -345,7 +500,7 @@ def usage_summary():
     with connection() as db:
         rows = db.execute(
             '''SELECT provider, model, COUNT(*) calls, SUM(input_tokens) input_tokens,
-                      SUM(output_tokens) output_tokens, ROUND(SUM(cost_usd), 4) cost_usd
+                      SUM(output_tokens) output_tokens, ROUND(CAST(SUM(cost_usd) AS NUMERIC), 4) cost_usd
                FROM ai_usage WHERE created_at >= ? GROUP BY provider, model''',
             (date.today().replace(day=1).isoformat(),),
         ).fetchall()
@@ -393,7 +548,7 @@ def feedback_report(limit=500):
             "SELECT COUNT(DISTINCT student_id) FROM progress WHERE updated_at >= datetime('now','-7 days')"
         ).fetchone()[0]
         top = [dict(r) for r in db.execute(
-            "SELECT topic, COUNT(*) AS students FROM progress GROUP BY lower(topic) ORDER BY students DESC LIMIT 15"
+            "SELECT MIN(topic) AS topic, COUNT(*) AS students FROM progress GROUP BY lower(topic) ORDER BY students DESC LIMIT 15"
         )]
         lessons = db.execute("SELECT COUNT(*) FROM lesson_cache WHERE cache_key NOT LIKE 'route|%' AND cache_key NOT LIKE 'map|%' AND cache_key NOT LIKE 'games|%'").fetchone()[0]
     return {

@@ -17,3 +17,4 @@ wikipedia-api>=0.7.1
 
 reportlab>=4.2.5
 truststore>=0.9.0   # use the system's trusted certificates for web research
+psycopg2-binary>=2.9.9   # Postgres database on the server (DATABASE_URL)
