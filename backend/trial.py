@@ -83,10 +83,16 @@ _ACTIONS = {
     "/api/notes/ask": "asked a question about their notes",
     "/api/chat": "asked the tutor a question",
     "/api/games": "played a learning game",
+    "/api/snap": "snapped a photo question",
+    "/api/challenges": "made a challenge for a friend",
+    "/api/rescue-plan": "used exam-night rescue",
+    "/api/class/create": "created a class",
+    "/api/class/join": "joined a class",
 }
 
-# requests that never need a place (joining, feedback, owner pages, health checks)
-_OPEN = ("/api/trial/", "/api/feedback", "/api/ai-status", "/admin", "/docs", "/openapi.json", "/health")
+# requests that never need a place (joining, feedback, owner pages, health checks,
+# and playing a friend's challenge from a shared link: that's how new students discover StudyPilot)
+_OPEN = ("/api/trial/", "/api/challenge/", "/api/feedback", "/api/ai-status", "/admin", "/docs", "/openapi.json", "/health")
 _last_log = {}
 
 

@@ -2,6 +2,9 @@ import React, { Component, createContext, useContext, useEffect, useMemo, useRef
 import confetti from 'canvas-confetti'
 import GameHub from './Games'
 import { pickSimulation } from './Simulations'
+import { SnapButton, VoiceButton } from './Snap'
+import { ChallengeMaker, ChallengePlay, ClassPanel, ReminderCard } from './Motivation'
+import { InstallAppButton, OfflineBanner, SavedLessons, findOfflineLesson, isDataSaver, saveOfflineLesson, useDataSaver } from './offline'
 import { ConceptMapView, ExamCountdown, ExamStudio, FeedbackButton, MyNotesView, TrialGate, ProgressDashboard, loadJSON, saveJSON } from './Studio'
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
@@ -569,7 +572,7 @@ function TopicVisualExplorer({ topicName, subjectName, onAskAboutStage }) {
     ctx.lineTo(toPxX(0), h)
     ctx.stroke()
 
-    ctx.strokeStyle = '#7c6cff'
+    ctx.strokeStyle = '#1f6f4a'
     ctx.lineWidth = 2.5
     ctx.beginPath()
     for (let px = 0; px <= w; px += 2) {
@@ -588,7 +591,7 @@ function TopicVisualExplorer({ topicName, subjectName, onAskAboutStage }) {
       const x2 = sliderVal + 2.2
       const y1 = fx + dfx * (x1 - sliderVal)
       const y2 = fx + dfx * (x2 - sliderVal)
-      ctx.strokeStyle = '#18c79c'
+      ctx.strokeStyle = '#c8961e'
       ctx.setLineDash([5, 4])
       ctx.lineWidth = 2
       ctx.beginPath()
@@ -606,10 +609,10 @@ function TopicVisualExplorer({ topicName, subjectName, onAskAboutStage }) {
       const left = Math.min(1, sliderVal)
       const right = Math.max(1, sliderVal)
       const mid = (left + right) / 2
-      ctx.fillStyle = 'rgba(24, 199, 156, 0.14)'
+      ctx.fillStyle = 'rgba(200, 150, 30, 0.14)'
       ctx.fillRect(toPxX(left), 0, Math.max(2, toPxX(right) - toPxX(left)), h)
 
-      ctx.strokeStyle = '#18c79c'
+      ctx.strokeStyle = '#c8961e'
       ctx.setLineDash([4, 4])
       ctx.beginPath()
       ctx.moveTo(toPxX(mid), 0)
@@ -1350,6 +1353,7 @@ function updateDailyStreak() {
 /* Click-to-play YouTube: shows a light thumbnail; the heavy player loads only when tapped. */
 function LiteYouTube({ id, title }) {
   const [playing, setPlaying] = useState(false)
+  const [saver] = useDataSaver()
   if (playing) {
     return (
       <div className="lite-yt playing">
@@ -1364,7 +1368,11 @@ function LiteYouTube({ id, title }) {
   }
   return (
     <button type="button" className="lite-yt" onClick={() => setPlaying(true)} aria-label={`Play video: ${title}`}>
-      <img src={`https://i.ytimg.com/vi/${id}/hqdefault.jpg`} alt="" loading="lazy" />
+      {saver ? (
+        <span className="lite-yt-saver">Data saver is on. Tap to load this video (uses data).</span>
+      ) : (
+        <img src={`https://i.ytimg.com/vi/${id}/hqdefault.jpg`} alt="" loading="lazy" />
+      )}
       <span className="lite-yt-play">▶</span>
     </button>
   )
@@ -1517,7 +1525,14 @@ function AliveOrb() {
 
 function StudyPilotWorkspace() {
   const [sid] = useState(getOrCreateStudentId)
-  const [page, setPage] = useState('Home')
+  const [page, setPage] = useState(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('class') ? 'Progress' : 'Home'
+    } catch {
+      return 'Home'
+    }
+  })
+  const [playCode, setPlayCode] = useState('')
   const [subject, setSubject] = useState('General')
   const [educationLevel, setEducationLevel] = useState('University / College (100L–400L)')
   const [level, setLevel] = useState(
@@ -1886,6 +1901,30 @@ function StudyPilotWorkspace() {
       .join(' ')
   }
 
+  function openSavedLesson(saved) {
+    if (!saved) return
+    abortRef.current?.abort()
+    const t = saved.topic
+    const text = saved.text || ''
+    setTopic(t)
+    setTopicQuery(t)
+    if (saved.subject) setSubject(saved.subject)
+    setThreeLevelsData(null)
+    setTopicPack(null)
+    setLesson(text)
+    setSources(saved.sources || [])
+    setVideos(saved.videos || [])
+    setExploreResult({ topic: t, explanation: text, sources: saved.sources || [], videos: saved.videos || [] })
+    setBuild({ ...EMPTY_BUILD, stage: 'done', label: 'Lesson ready' })
+    setLaunchOpen(false)
+    setExploreTab('lesson')
+    setChat([])
+    setErrorMsg('')
+    hydrateSolvedQuestionsFor(t)
+    setPage('Explore')
+    window.scrollTo({ top: 0 })
+  }
+
   async function startTopicDirect(
     targetTopic,
     targetSubject = subject,
@@ -1897,6 +1936,16 @@ function StudyPilotWorkspace() {
     if (!clean) {
       setErrorMsg('Type a topic first.')
       inputRef.current?.focus()
+      return
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false && !options.force) {
+      const saved = findOfflineLesson(clean)
+      if (saved) {
+        openSavedLesson(saved)
+        return
+      }
+      setErrorMsg(`You're offline. "${clean}" isn't saved on this phone yet. Connect to data to get it, or open one of your saved lessons below.`)
       return
     }
 
@@ -1929,6 +1978,8 @@ function StudyPilotWorkspace() {
       let resolvedTopic = clean
       let text = ''
       let streamError = null
+      let gotSources = []
+      let gotVideos = []
 
       try {
         await streamRequest(
@@ -1966,6 +2017,8 @@ function StudyPilotWorkspace() {
               case 'research': {
                 const src = Array.isArray(ev.sources) ? ev.sources : []
                 const vids = Array.isArray(ev.videos) ? ev.videos : []
+                gotSources = src
+                gotVideos = vids
                 setSources(src)
                 setVideos(vids)
                 setExploreResult((prev) => ({ ...(prev || {}), sources: src, videos: vids }))
@@ -2016,6 +2069,17 @@ function StudyPilotWorkspace() {
       }
       setBuild((b) => ({ ...b, stage: 'done', label: 'Lesson ready' }))
 
+      // keep a copy on the phone so it opens later with no data
+      try {
+        saveOfflineLesson({ topic: resolvedTopic, subject: effectiveSubject, text: normalizeMathSource(text), sources: gotSources, videos: gotVideos })
+      } catch {
+        /* storage full or blocked: not a problem */
+      }
+
+      if (isDataSaver()) {
+        setPackStatus('failed')
+      } else {
+
       // Fetch the supplementary AI content in the background, ONE AFTER ANOTHER.
       // Running these at the same time as each other used to blow Groq's per-minute token limit.
       setPackStatus('loading')
@@ -2043,6 +2107,7 @@ function StudyPilotWorkspace() {
           /* keep defaults */
         }
       })()
+      }
 
       Promise.all([
         request(
@@ -2240,7 +2305,7 @@ function StudyPilotWorkspace() {
         json({
           topic: cleanTopicTitle(topic || topicQuery),
           notes,
-          history: nextHistory,
+          history: nextHistory.map((m) => ({ role: m.role, content: m.content })),
           question: q,
           subject,
           education_level: educationLevel,
@@ -2254,6 +2319,28 @@ function StudyPilotWorkspace() {
       setChat([...nextHistory, { role: 'assistant', content: normalizeMathSource(d?.reply || '') }])
       addXp(10)
     }, 'Thinking…')
+  }
+
+  async function handleSnapPhoto(dataUrl, preview) {
+    if (busy) return
+    const note = String(question || '').trim()
+    const userMsg = { role: 'user', content: note ? `📷 Photo of a question. ${note}` : '📷 Photo of a question', image: preview }
+    const base = [...chat, userMsg]
+    setChat(base)
+    setQuestion('')
+    setPage('Tutor')
+    await run(async () => {
+      const d = await request(
+        '/api/snap',
+        json({ image: dataUrl, media_type: 'image/jpeg', subject, education_level: educationLevel, note }),
+        sid
+      )
+      setChat([
+        ...base,
+        { role: 'assistant', content: normalizeMathSource(d?.markdown || ''), lessonTopic: d?.readable ? d?.topic || '' : '' },
+      ])
+      if (d?.readable) addXp(10)
+    }, 'Reading your photo…')
   }
 
   async function handleResetPrivacyData() {
@@ -2469,6 +2556,19 @@ function StudyPilotWorkspace() {
         </div>
       )}
 
+      <OfflineBanner />
+      {playCode && (
+        <ChallengePlay
+          apiBase={API_BASE}
+          studentId={sid}
+          code={playCode}
+          renderText={renderInlineMarkdown}
+          onClose={() => {
+            setPlayCode('')
+            addXp(15)
+          }}
+        />
+      )}
       <main className="main-content">
         <KeepAlive active={page === 'Home'} render={() => (
           <>
@@ -2523,6 +2623,11 @@ function StudyPilotWorkspace() {
                 </button>
               </form>
 
+              <div className="snap-strip">
+                <SnapButton onPhoto={handleSnapPhoto} disabled={busy} label="📷 Snap a question" className="secondary-btn snap-btn" />
+                <span>Stuck on a question from your textbook or a past paper? Take a photo and I'll solve it with you, step by step.</span>
+              </div>
+
               <div className="quick-chips">
                 <span className="chips-label">Try:</span>
                 {STARTER_TOPICS.map((item) => (
@@ -2544,6 +2649,8 @@ function StudyPilotWorkspace() {
                   See all courses →
                 </button>
               </div>
+
+              <InstallAppButton />
 
               <div className="quote-strip">
                 <div>
@@ -2596,6 +2703,9 @@ function StudyPilotWorkspace() {
                 </div>
               )}
             </div>
+
+            <SavedLessons onOpen={openSavedLesson} />
+            <ReminderCard />
 
             <div className="two-col-grid">
               <div className="surface-card notes-box">
@@ -2825,6 +2935,15 @@ function StudyPilotWorkspace() {
                 >
                   {pdfProgress !== null ? 'Preparing PDF…' : 'Download PDF'}
                 </button>
+                <ChallengeMaker
+                  apiBase={API_BASE}
+                  studentId={sid}
+                  topic={currentTopicTitle}
+                  subject={subject}
+                  educationLevel={educationLevel}
+                  onOpen={setPlayCode}
+                  disabled={!currentLessonText || busy}
+                />
                 {pdfError && (
                   <div className="pdf-error" role="alert">
                     <span>
@@ -3516,7 +3635,7 @@ function StudyPilotWorkspace() {
                                 {isAnswered && (
                                   <div
                                     className="step-text"
-                                    style={{ color: isRight ? '#8ce9cf' : '#ffb3be' }}
+                                    style={{ color: isRight ? '#e0b44c' : '#ffb3be' }}
                                   >
                                     {isRight ? 'Nice work! ' : 'Step check: '}
                                     {renderInlineMarkdown(item.explain)}
@@ -3632,7 +3751,8 @@ function StudyPilotWorkspace() {
                 <div className="empty-state">
                   <p>
                     Ask me anything about this topic. If you're stuck on a step, tell me which one and I'll go
-                    through it slowly. You can also paste a question from your past paper.
+                    through it slowly. You can also paste a question from your past paper, take a photo of it with
+                    📷, or tap 🎙 and just say it.
                   </p>
                 </div>
               ) : (
@@ -3641,7 +3761,13 @@ function StudyPilotWorkspace() {
                     <div className="msg-role">
                       {m.role === 'user' ? 'You' : 'Your tutor'}
                     </div>
+                    {m.image && <img className="chat-photo" src={m.image} alt="Your photo" />}
                     <LessonMarkdown content={m.content} />
+                    {m.lessonTopic && (
+                      <button type="button" className="secondary-btn chat-lesson-btn" onClick={() => openLesson(m.lessonTopic)} disabled={busy}>
+                        Teach me the whole topic: {m.lessonTopic} →
+                      </button>
+                    )}
                   </div>
                 ))
               )}
@@ -3661,10 +3787,13 @@ function StudyPilotWorkspace() {
                   }
                 }}
               />
+              <VoiceButton disabled={busy} onText={(t, done) => (done ? handleSendChat(null, t) : setQuestion(t))} />
+              <SnapButton onPhoto={handleSnapPhoto} disabled={busy} label="📷" className="mic-btn snap-icon-btn" />
               <button type="submit" className="primary-btn" disabled={!question.trim() || busy}>
                 Send
               </button>
             </form>
+            {busy && busyLabel === 'Reading your photo…' && <p className="snap-wait">Reading your photo… this takes about 10 seconds.</p>}
           </section>
           </>
         )} />
@@ -3689,6 +3818,7 @@ function StudyPilotWorkspace() {
             }}
             onDeleteData={handleResetPrivacyData}
           />
+          <ClassPanel apiBase={API_BASE} studentId={sid} xp={xp} streak={streak} onStartLesson={openLesson} />
           </>
         )} />
       </main>
@@ -3696,8 +3826,41 @@ function StudyPilotWorkspace() {
   )
 }
 
+function GuestChallenge({ code, onDone }) {
+  const theme = (() => {
+    try {
+      return window.localStorage.getItem('studypilot_theme') || 'light'
+    } catch {
+      return 'light'
+    }
+  })()
+  return (
+    <div className={`app-shell theme-${theme} guest-shell`}>
+      <ChallengePlay apiBase={API_BASE} studentId={getOrCreateStudentId()} code={code} guest renderText={renderInlineMarkdown} onClose={onDone} />
+    </div>
+  )
+}
+
 export default function App() {
   const [resetKey, setResetKey] = useState(0)
+  const [guestCode, setGuestCode] = useState(() => {
+    try {
+      return (new URLSearchParams(window.location.search).get('challenge') || '').toUpperCase()
+    } catch {
+      return ''
+    }
+  })
+  if (guestCode) {
+    return (
+      <GuestChallenge
+        code={guestCode}
+        onDone={() => {
+          window.history.replaceState(null, '', window.location.pathname)
+          setGuestCode('')
+        }}
+      />
+    )
+  }
   return (
     <AppErrorBoundary
       key={resetKey}

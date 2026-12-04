@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { RescueMode, setMyName } from './Motivation'
 
 /*
  * StudyPilot Studio tabs:
@@ -144,9 +145,20 @@ export function ExamStudio(props) {
           <button type="button" className={view === 'plan' ? 'active' : ''} onClick={() => setView('plan')}>
             Study plan
           </button>
+          <button type="button" className={view === 'rescue' ? 'active' : ''} onClick={() => setView('rescue')}>
+            Exam tomorrow?
+          </button>
         </div>
       </div>
-      {view === 'cbt' ? (
+      {view === 'rescue' ? (
+        <RescueMode
+          {...props}
+          onMock={(topics) => {
+            setCbtPreset({ topics, count: 10 })
+            setView('cbt')
+          }}
+        />
+      ) : view === 'cbt' ? (
         <CbtPractice {...props} preset={cbtPreset} clearPreset={() => setCbtPreset(null)} />
       ) : (
         <StudyPlanner
@@ -1456,6 +1468,7 @@ export function TrialGate({ apiBase = '', studentId, children }) {
     fetch(`${apiBase}/api/trial/status?student_id=${encodeURIComponent(studentId)}`)
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error('status'))))
       .then((s) => {
+        if (s.name) setMyName(s.name)
         setStatus(s)
         if (!s.joined && s.places_left <= 0) setFull(true)
       })
@@ -1475,6 +1488,7 @@ export function TrialGate({ apiBase = '', studentId, children }) {
     setError('')
     try {
       const res = await post('/api/trial/join', { student_id: studentId, name, code, contact })
+      if (res.joined) setMyName(res.name || name)
       if (res.joined) setStatus((s) => ({ ...s, joined: true, name: res.name, number: res.number, justJoined: true }))
       else if (res.full) setFull(true)
     } catch (err) {

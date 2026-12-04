@@ -81,6 +81,11 @@ init_trial_tables()
 app.middleware("http")(trial_gate)
 app.include_router(trial_router)
 
+from social import init_social_tables, router as social_router  # noqa: E402  (challenges, class codes, exam-night rescue)
+
+init_social_tables()
+app.include_router(social_router)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -846,6 +851,28 @@ def lesson_pdf(req: LessonPdfRequest):
     return Response(content=data, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
+class SnapRequest(BaseModel):
+    image: str  # base64 (or a data: URL) of the photo, already shrunk by the phone
+    media_type: str = "image/jpeg"
+    subject: str = ""
+    education_level: str = ""
+    note: str = ""
+
+
+@app.post("/api/snap")
+def snap_question(req: SnapRequest, request: Request):
+    """A photo of a question -> the question typed out and solved step by step."""
+    from snap import solve_photo
+
+    trial_touch(request.headers.get("X-Student-Id", ""), "/api/snap", (req.note or "photo")[:60])
+    try:
+        return solve_photo(req.image, req.media_type, req.subject, req.education_level, req.note)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
 # ---------------------------------------------------------------------------
 # The website itself. Snap Deploy runs only this backend, so the backend also serves the built frontend:
 # copy frontend/dist into backend/static after `npm run build` (see the deploy steps). Anything that is not
@@ -869,7 +896,9 @@ if (_STATIC_DIR / "index.html").is_file():
             raise HTTPException(status_code=404, detail="Not Found")
         wanted = (_STATIC_DIR / full_path).resolve()
         if full_path and wanted.is_file() and _STATIC_DIR in wanted.parents:
-            return _FileResponse(str(wanted))  # favicon, images, etc.
+            if full_path in ("sw.js", "manifest.json"):  # always check for a newer app version
+                return _FileResponse(str(wanted), headers={"Cache-Control": "no-cache"})
+            return _FileResponse(str(wanted))  # icons, images, etc.
         return _FileResponse(str(_STATIC_DIR / "index.html"), headers={"Cache-Control": "no-cache"})
 
 else:
