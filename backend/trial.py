@@ -228,6 +228,84 @@ def _wa(contact: str) -> str:
     return f"<a href='https://wa.me/{digits}' target='_blank'>{html.escape(c)}</a>"
 
 
+GROQ_DAILY_TOKENS = 200_000  # free tier, per model, per day (Groq resets it daily)
+
+
+def _usage_and_db_html() -> str:
+    """AI usage (today / 7 days / this month) and what's in the database, for the owner page."""
+    from datetime import datetime, timedelta, timezone
+
+    e = html.escape
+    now = datetime.now(timezone.utc)
+    fmt = "%Y-%m-%d %H:%M:%S"
+    periods = [
+        ("Today", now.strftime("%Y-%m-%d 00:00:00")),
+        ("Last 7 days", (now - timedelta(days=7)).strftime(fmt)),
+        ("This month", now.strftime("%Y-%m-01 00:00:00")),
+    ]
+    out = []
+    try:
+        with connection() as db:
+            for label, since in periods:
+                rows = db.execute(
+                    "SELECT provider, model, COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(cost_usd) "
+                    "FROM ai_usage WHERE created_at >= ? GROUP BY provider, model ORDER BY provider, model",
+                    (since,),
+                ).fetchall()
+                total = sum(float(r[5] or 0) for r in rows)
+                body = ""
+                for r in rows:
+                    tokens = int(r[3] or 0) + int(r[4] or 0)
+                    note = ""
+                    if label == "Today" and r[0] == "groq":
+                        pct = 100 * tokens / GROQ_DAILY_TOKENS
+                        colour = "#b91c1c" if pct >= 85 else "#b45309" if pct >= 60 else "#047857"
+                        note = f" <b style='color:{colour}'>({pct:.0f}% of today's free limit)</b>"
+                    body += (
+                        f"<tr><td>{e(r[0])}</td><td>{e(r[1])}</td><td>{r[2]}</td>"
+                        f"<td>{int(r[3] or 0):,}</td><td>{int(r[4] or 0):,}</td><td>{tokens:,}{note}</td><td>${float(r[5] or 0):.4f}</td></tr>"
+                    )
+                body = body or "<tr><td colspan=7>No AI calls yet.</td></tr>"
+                out.append(
+                    f"<h4>{label} · <b>${total:.4f}</b> spent</h4><table><tr><th>Provider</th><th>Model</th><th>Calls</th>"
+                    f"<th>Tokens in</th><th>Tokens out</th><th>Total tokens</th><th>Cost</th></tr>{body}</table>"
+                )
+
+            def count(sql):
+                try:
+                    return db.execute(sql).fetchone()[0]
+                except Exception:
+                    return "–"
+
+            stats = [
+                ("Lessons in the library", count("SELECT COUNT(*) FROM lesson_cache WHERE cache_key NOT LIKE 'route|%' AND cache_key NOT LIKE 'map|%' AND cache_key NOT LIKE 'games|%'")),
+                ("Students who studied", count("SELECT COUNT(DISTINCT student_id) FROM progress")),
+                ("Topics studied (all students)", count("SELECT COUNT(*) FROM progress")),
+                ("Feedback messages", count("SELECT COUNT(*) FROM feedback")),
+                ("Friend challenges made", count("SELECT COUNT(*) FROM challenges")),
+                ("Challenge games played", count("SELECT COUNT(*) FROM challenge_results")),
+                ("Classes", count("SELECT COUNT(*) FROM classes")),
+                ("Students in classes", count("SELECT COUNT(*) FROM class_members")),
+                ("Phones with notifications on", count("SELECT COUNT(*) FROM push_subscriptions")),
+            ]
+    except Exception as exc:
+        return f"<div class='card'><h3>AI usage</h3><p>Couldn't read usage: {e(str(exc)[:200])}</p></div>"
+
+    try:
+        from lesson_jobs import _JOBS
+
+        writing = [j for j in list(_JOBS.values()) if not j.done]
+        jobs = f"{len(writing)} lesson(s) being written right now" + (": " + ", ".join(e(j.topic) for j in writing[:6]) if writing else "")
+    except Exception:
+        jobs = ""
+    db_rows = "".join(f"<tr><td>{e(k)}</td><td><b>{v}</b></td></tr>" for k, v in stats)
+    return (
+        f"<div class='card'><h3>AI usage</h3><small>Groq free limit: about {GROQ_DAILY_TOKENS:,} tokens per model per day. "
+        f"Claude is the paid backup. Times are UTC.</small>{''.join(out)}</div>"
+        f"<div class='card'><h3>Database</h3><small>{jobs}</small><table>{db_rows}</table></div>"
+    )
+
+
 @router.get("/admin", response_class=HTMLResponse)
 def admin_page(key: str = ""):
     """Owner dashboard: open /admin?key=YOUR_FEEDBACK_ADMIN_KEY on your phone. Refreshes every 30 seconds."""
@@ -264,5 +342,6 @@ td,th{{border:1px solid #e5e7eb;padding:6px;text-align:left}}th{{background:#eef
 <br><small>Storage: {'<b style="color:#047857">Postgres database (kept safely across restarts)</b>' if USING_POSTGRES else '<b style="color:#b91c1c">Local file: on Snap Deploy this is WIPED on every restart. Set DATABASE_URL.</b>'}</small></div>
 <div class="card"><h3>Testers</h3><table><tr><th>#</th><th>Name</th><th>WhatsApp</th><th>Joined</th><th>Last active</th><th>Lessons</th><th>Actions</th><th>Last thing they did</th></tr>{rows}</table></div>
 <div class="card"><h3>Feedback</h3><ul>{fbs}</ul></div>
+{_usage_and_db_html()}
 <div class="card"><h3>Waiting list</h3><ul>{wait}</ul></div>
 </body></html>"""
