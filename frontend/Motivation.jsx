@@ -1,5 +1,5 @@
 /* Learning together: Challenge a friend, Class codes, Exam-night rescue, Daily reminder. */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 
 /* ---------------------------------------------------------------- shared helpers */
 export function getMyName() {

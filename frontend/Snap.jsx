@@ -1,5 +1,5 @@
 /* Snap a question (camera) and Ask by voice (microphone) for the tutor. */
-import { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 
 /* Shrink the photo on the phone before sending: a 4 MB camera photo becomes ~150-250 KB.
    Saves the student's data and makes the upload fast on 3G. */
