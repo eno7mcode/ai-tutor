@@ -86,6 +86,16 @@ from social import init_social_tables, router as social_router  # noqa: E402  (c
 init_social_tables()
 app.include_router(social_router)
 
+from lesson_jobs import router as lesson_jobs_router  # noqa: E402  (lessons that survive leaving the app)
+
+app.include_router(lesson_jobs_router)
+try:
+    from webpush import init_push_tables
+
+    init_push_tables()
+except Exception as _exc:  # notifications are a bonus: never stop the app starting
+    log.warning("Phone notifications disabled: %s", _exc)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -653,6 +663,21 @@ def learn_topic_stream(req: LearnTopicRequest, request: Request):
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/api/lesson-jobs")
+def start_lesson_job(req: LearnTopicRequest, request: Request):
+    """Start writing a lesson in the background. The phone collects the parts with GET /api/lesson-jobs/{id},
+    so switching to WhatsApp (or losing signal) no longer kills the lesson."""
+    from lesson_jobs import start_job
+
+    sid = request.headers.get("X-Student-Id", "") or req.student_id
+    try:
+        trial_touch(sid, "/api/learn-topic-stream", (req.topic or "")[:60])
+    except Exception:
+        pass
+    job = start_job(sid, (req.topic or "").strip(), lambda: build_lesson_stream(req.topic, **_lesson_kwargs(req)))
+    return {"job_id": job.id, "topic": job.topic}
 
 
 @app.post("/api/learn-topic")

@@ -5673,3 +5673,44 @@ html[data-theme='light'] #root,
 .reminder-row label { display: grid; gap: 6px; font-weight: 600; font-size: 0.92rem; }
 .reminder-row a { text-decoration: none; display: inline-flex; align-items: center; }
 .reminder-done { margin-top: 10px !important; }
+
+/* ---------- lesson keeps writing while you're away ---------- */
+.notify-box {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(31, 111, 74, 0.08);
+  border: 1px solid rgba(31, 111, 74, 0.2);
+  font-size: 0.92rem;
+}
+.notify-line { font-weight: 600; }
+.notify-sub { color: var(--muted); font-size: 0.86rem; }
+.notify-on { color: var(--accent); font-weight: 700; }
+.notify-btn { padding: 8px 14px; }
+
+.ready-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 150;
+  width: min(560px, calc(100% - 24px));
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 12px 12px 16px;
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid rgba(31, 111, 74, 0.35);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.22);
+  animation: toastUp 0.25s ease-out;
+}
+.ready-toast-text { flex: 1; font-size: 0.95rem; }
+.ready-toast .primary-btn { white-space: nowrap; padding: 8px 14px; }
+.ready-toast-x { border: 0; background: none; color: var(--muted); font-size: 1.3rem; cursor: pointer; padding: 0 4px; }
+@keyframes toastUp { from { transform: translate(-50%, 12px); opacity: 0; } to { transform: translate(-50%, 0); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .ready-toast { animation: none; } }

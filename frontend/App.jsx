@@ -3,6 +3,7 @@ import confetti from 'canvas-confetti'
 import GameHub from './Games'
 import { pickSimulation } from './Simulations'
 import { SnapButton, VoiceButton } from './Snap'
+import { NotifyMeButton, notifyLessonReady } from './notify'
 import { ChallengeMaker, ChallengePlay, ClassPanel, ReminderCard } from './Motivation'
 import { InstallAppButton, OfflineBanner, SavedLessons, findOfflineLesson, isDataSaver, saveOfflineLesson, useDataSaver } from './offline'
 import { ConceptMapView, ExamCountdown, ExamStudio, FeedbackButton, MyNotesView, TrialGate, ProgressDashboard, loadJSON, saveJSON } from './Studio'
@@ -148,6 +149,129 @@ async function streamRequest(path, body, studentId, onEvent, signal) {
     }
   }
   flush(buffer + decoder.decode())
+}
+
+/* ---- Lessons written in the background on the server ----
+   The phone asks the server to start a lesson (gets a ticket), then collects the parts with the ticket.
+   If the phone pauses the page (student opens WhatsApp) or loses signal, it simply asks again when it can:
+   the server never stopped writing. The ticket is kept on the phone, so even if the browser closes the tab,
+   the lesson is picked up again next time the app opens. */
+const PENDING_LESSON_KEY = 'studypilot_pending_lesson'
+
+function readPendingLesson() {
+  try {
+    const p = JSON.parse(localStorage.getItem(PENDING_LESSON_KEY) || 'null')
+    if (p && p.jobId && Date.now() - (p.startedAt || 0) < 3 * 3600 * 1000) return p
+    if (p) localStorage.removeItem(PENDING_LESSON_KEY)
+  } catch {
+    /* ignore */
+  }
+  return null
+}
+
+function savePendingLesson(p) {
+  try {
+    localStorage.setItem(PENDING_LESSON_KEY, JSON.stringify(p))
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearPendingLesson(jobId) {
+  try {
+    const p = JSON.parse(localStorage.getItem(PENDING_LESSON_KEY) || 'null')
+    if (!jobId || !p || p.jobId === jobId) localStorage.removeItem(PENDING_LESSON_KEY)
+  } catch {
+    /* ignore */
+  }
+}
+
+/* wait a little, but wake up at once when the student comes back to the app or the signal returns */
+function waitUntilBack(ms) {
+  return new Promise((resolve) => {
+    let timer = null
+    const finish = () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('online', finish)
+      resolve()
+    }
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') finish()
+    }
+    timer = setTimeout(finish, ms)
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('online', finish)
+  })
+}
+
+async function lessonJobRequest(body, studentId, onEvent, signal, resumeJobId = '') {
+  const headers = { 'Content-Type': 'application/json', 'X-Student-Token': getOrCreateStudentToken(studentId), 'X-Student-Id': studentId }
+  const fatal = (message) => Object.assign(new Error(message), { fatal: true })
+  let jobId = resumeJobId
+
+  if (!jobId) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const res = await fetch(`${API_BASE}/api/lesson-jobs`, { method: 'POST', headers, body: JSON.stringify(body), signal })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw fatal(data.detail || data.error || `Request failed (${res.status})`)
+        jobId = data.job_id
+        break
+      } catch (err) {
+        if (err?.name === 'AbortError' || err?.fatal || attempt >= 3) throw err
+        await waitUntilBack(1500 * (attempt + 1))
+      }
+    }
+  }
+  savePendingLesson({ jobId, topic: body.topic, subject: body.subject, startedAt: Date.now() })
+
+  const cancel = () =>
+    fetch(`${API_BASE}/api/lesson-jobs/${jobId}/cancel`, { method: 'POST', headers, keepalive: true }).catch(() => null)
+  let after = 0
+  let misses = 0
+  for (;;) {
+    if (signal?.aborted) {
+      cancel()
+      clearPendingLesson(jobId)
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    let data
+    try {
+      const res = await fetch(`${API_BASE}/api/lesson-jobs/${jobId}?after=${after}&wait=20`, { headers, signal, cache: 'no-store' })
+      if (res.status === 404) {
+        clearPendingLesson(jobId)
+        const d = await res.json().catch(() => ({}))
+        throw fatal(d.detail || 'This lesson is no longer on the server. Please tap Teach me again.')
+      }
+      if (!res.ok) throw new Error(`Request failed (${res.status})`)
+      data = await res.json()
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        cancel()
+        clearPendingLesson(jobId)
+        throw err
+      }
+      if (err?.fatal) throw err
+      // the phone paused us or the signal dropped: the server is still writing, so just ask again
+      misses += 1
+      if (misses > 60) {
+        throw new Error(
+          "We couldn't reach StudyPilot for a while. Check your data, then tap Teach me again: your lesson kept being written, so it will open quickly."
+        )
+      }
+      await waitUntilBack(Math.min(1000 * misses, 8000))
+      continue
+    }
+    misses = 0
+    const events = Array.isArray(data.events) ? data.events : []
+    for (const ev of events) onEvent(ev)
+    after = typeof data.next === 'number' ? data.next : after + events.length
+    if (data.done) {
+      clearPendingLesson(jobId)
+      return
+    }
+  }
 }
 
 function json(body) {
@@ -734,7 +858,7 @@ function TopicVisualExplorer({ topicName, subjectName, onAskAboutStage }) {
 }
 
 /* Popup shown as soon as a lesson is requested: quote -> facts -> "start reading" -> confetti */
-function LessonLaunchModal({ build, topic, quote, onStart, onClose }) {
+function LessonLaunchModal({ build, topic, quote, onStart, onClose, studentId }) {
   const [factIdx, setFactIdx] = useState(0)
   const facts = build.facts || []
   const done = build.stage === 'done'
@@ -902,6 +1026,8 @@ function LessonLaunchModal({ build, topic, quote, onStart, onClose }) {
           </button>
           {!done && canStart && <span className="launch-hint">The rest will keep coming in while you read.</span>}
         </div>
+
+        {!done && <NotifyMeButton apiBase={API_BASE} studentId={studentId} />}
 
         {build.warnings?.length > 0 && (
           <p className="builder-warning">
@@ -1584,6 +1710,9 @@ function StudyPilotWorkspace() {
   }
   const [build, setBuild] = useState(EMPTY_BUILD)
   const [launchOpen, setLaunchOpen] = useState(false)
+  const launchOpenRef = useRef(false)
+  launchOpenRef.current = launchOpen
+  const [readyToast, setReadyToast] = useState('')
   const [launchQuoteIdx, setLaunchQuoteIdx] = useState(0)
   const [lessonLength, setLessonLength] = useState('full')
   const abortRef = useRef(null)
@@ -1925,6 +2054,42 @@ function StudyPilotWorkspace() {
     window.scrollTo({ top: 0 })
   }
 
+  useEffect(() => {
+    const pending = readPendingLesson()
+    if (!pending) return
+    let gone = false
+    fetch(`${API_BASE}/api/lesson-jobs/${pending.jobId}?after=0&wait=0`, { headers: { 'X-Student-Id': sid }, cache: 'no-store' })
+      .then((r) => {
+        if (gone) return
+        if (r.status === 404) {
+          clearPendingLesson(pending.jobId)
+          return
+        }
+        if (r.ok) startTopicDirect(pending.topic, pending.subject || subject, 'Explore', '', { resumeJobId: pending.jobId })
+      })
+      .catch(() => null) // offline: try again next time the app opens
+    return () => {
+      gone = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    const base = 'StudyPilot'
+    const writing = build.active && build.stage !== 'done'
+    const set = () => {
+      if (writing) document.title = `⏳ Writing: ${topic || 'your lesson'}`
+      else if (build.stage === 'done' && document.visibilityState === 'hidden') document.title = '✅ Your lesson is ready'
+      else document.title = base
+    }
+    set()
+    const onVis = () => {
+      if (document.visibilityState === 'visible') document.title = writing ? `⏳ Writing: ${topic || 'your lesson'}` : base
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [build.active, build.stage, topic])
+
   async function startTopicDirect(
     targetTopic,
     targetSubject = subject,
@@ -1982,8 +2147,7 @@ function StudyPilotWorkspace() {
       let gotVideos = []
 
       try {
-        await streamRequest(
-          '/api/learn-topic-stream',
+        await lessonJobRequest(
           {
             topic: clean,
             subject: effectiveSubject,
@@ -2055,7 +2219,8 @@ function StudyPilotWorkspace() {
                 break
             }
           },
-          controller.signal
+          controller.signal,
+          options.resumeJobId || ''
         )
       } catch (err) {
         if (err?.name === 'AbortError') return
@@ -2068,6 +2233,8 @@ function StudyPilotWorkspace() {
         throw new Error(streamError)
       }
       setBuild((b) => ({ ...b, stage: 'done', label: 'Lesson ready' }))
+      if (!launchOpenRef.current) setReadyToast(resolvedTopic)
+      notifyLessonReady(resolvedTopic)
 
       // keep a copy on the phone so it opens later with no data
       try {
@@ -2557,6 +2724,28 @@ function StudyPilotWorkspace() {
       )}
 
       <OfflineBanner />
+      {readyToast && (
+        <div className="ready-toast no-print" role="status">
+          <span className="ready-toast-text">
+            ✅ Your lesson on <strong>{readyToast}</strong> is ready.
+          </span>
+          <button
+            type="button"
+            className="primary-btn"
+            onClick={() => {
+              setReadyToast('')
+              setExploreTab('lesson')
+              setPage('Explore')
+              window.scrollTo({ top: 0 })
+            }}
+          >
+            Read it
+          </button>
+          <button type="button" className="ready-toast-x" aria-label="Close" onClick={() => setReadyToast('')}>
+            ×
+          </button>
+        </div>
+      )}
       {playCode && (
         <ChallengePlay
           apiBase={API_BASE}
@@ -3015,6 +3204,7 @@ function StudyPilotWorkspace() {
                 quote={SCHOLAR_QUOTES[launchQuoteIdx % SCHOLAR_QUOTES.length]}
                 onStart={() => setLaunchOpen(false)}
                 onClose={() => setLaunchOpen(false)}
+                studentId={sid}
               />
             )}
 

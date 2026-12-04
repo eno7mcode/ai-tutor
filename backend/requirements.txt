@@ -19,3 +19,4 @@ reportlab>=4.2.5
 truststore>=0.9.0   # use the system's trusted certificates for web research
 psycopg2-binary>=2.9.9   # Postgres database on the server (DATABASE_URL)
 matplotlib>=3.8.0   # draws maths formulas in the downloadable lesson PDF
+cryptography>=42.0.0   # phone notifications when a lesson is ready (Web Push)
